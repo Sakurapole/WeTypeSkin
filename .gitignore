@@ -1,0 +1,17 @@
+# Generated CMake/MSBuild output
+/build/
+
+# Local skin assets may have separate redistribution rights
+/skins/*.ssf
+!/skins/.gitkeep
+
+# Local runtime state and logs
+/active_skin.ini
+/settings.ini
+*.log
+
+# Visual Studio / editor state
+.vs/
+*.user
+*.suo
+.idea/
