@@ -3,10 +3,13 @@
 #include <memory>
 #include <string>
 #include <functional>
+#include <vector>
+#include <cstdint>
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct IDXGISwapChain;
+struct ID3D11ShaderResourceView;
 
 namespace wetype_skin {
 
@@ -34,6 +37,12 @@ public:
     // Get swap chain for advanced operations
     IDXGISwapChain* GetSwapChain() const;
 
+    // Upload a BGRA preview image for ImGui::Image. The pixels are copied.
+    bool UpdatePreviewTexture(const std::vector<uint8_t>& bgra_pixels,
+                              uint32_t width, uint32_t height);
+    void ClearPreviewTexture();
+    void* GetPreviewTexture() const;
+
     bool IsInitialized() const { return initialized_; }
 
 private:
@@ -41,6 +50,7 @@ private:
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     IDXGISwapChain* swap_chain_ = nullptr;
+    ID3D11ShaderResourceView* preview_texture_ = nullptr;
     bool initialized_ = false;
 
     bool CreateDeviceAndSwapChain();

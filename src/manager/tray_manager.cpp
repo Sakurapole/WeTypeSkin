@@ -136,4 +136,32 @@ bool TrayManager::RemoveAutoStart() {
     return SetAutoStartEnabled(false);
 }
 
+bool TrayManager::RemoveAutoStartForInstallation(const std::wstring& installation_path) {
+    HKEY hKey = nullptr;
+    const wchar_t* subkey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+        return true;
+    }
+
+    wchar_t value[MAX_PATH * 4] = {};
+    DWORD size = sizeof(value);
+    DWORD type = 0;
+    const LONG query_result = RegQueryValueExW(
+        hKey, L"WeTypeSkinMgr", nullptr, &type,
+        reinterpret_cast<LPBYTE>(value), &size);
+
+    bool success = query_result == ERROR_FILE_NOT_FOUND;
+    if (query_result == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        if (AutostartCommandTargetsInstallation(value, installation_path)) {
+            const LONG delete_result = RegDeleteValueW(hKey, L"WeTypeSkinMgr");
+            success = delete_result == ERROR_SUCCESS || delete_result == ERROR_FILE_NOT_FOUND;
+        } else {
+            success = true;
+        }
+    }
+
+    RegCloseKey(hKey);
+    return success;
+}
+
 } // namespace wetype_skin

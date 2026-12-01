@@ -133,6 +133,13 @@ add_executable(test_startup_options
 target_include_directories(test_startup_options PRIVATE src)
 add_test(NAME startup_options COMMAND test_startup_options)
 
+add_executable(test_skin_ui_helpers
+    src/tests/test_skin_ui_helpers.cpp
+)
+target_include_directories(test_skin_ui_helpers PRIVATE src)
+target_link_libraries(test_skin_ui_helpers PRIVATE wetype_ssf)
+add_test(NAME skin_ui_helpers COMMAND test_skin_ui_helpers)
+
 # Make the built application self-contained for the QUICK_START.md launch command.
 # The manager searches beside the executable for skins/ and the hook DLL.
 add_custom_command(TARGET WeTypeSkinMgr POST_BUILD

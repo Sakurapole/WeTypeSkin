@@ -10,6 +10,14 @@ Open PowerShell in the repository directory and run:
 
 Requirements: Windows 10/11 x64, Visual Studio 2022 with C++ desktop tools and Windows SDK, CMake 3.20+, and network access for the first Dear ImGui fetch.
 
+To build the Windows installer, install Inno Setup 6 and run:
+
+```powershell
+.\installer\build-installer.ps1
+```
+
+The setup file is written to `build\installer\WeTypeSkinMgr-0.1.1-setup.exe`. If Inno Setup is installed in a custom location, set `INNO_SETUP_COMPILER` to its `ISCC.exe` path before running the script. The installer defaults to a per-user location and does not include skin files.
+
 To clean and rebuild:
 
 ```powershell

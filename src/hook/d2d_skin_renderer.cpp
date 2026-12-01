@@ -403,6 +403,10 @@ LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         CheckAndReloadSkinConfig();
         if (!g_skinEnabled || !g_hwndCandidate || !IsWindow(g_hwndCandidate) || !IsWindowVisible(g_hwndCandidate)) {
             HideBackdropWindow();
+        } else {
+            // Re-run the compositor so the synthetic pinyin caret can blink
+            // without requiring new input or a renderer repaint.
+            InvalidateRect(g_hwndCandidate, nullptr, FALSE);
         }
         return 0;
     }
@@ -874,6 +878,20 @@ BOOL RenderSkinnedCandidateFrame(
                     } else if (synthPyLayout) {
                         D2D1_POINT_2F drawPt{pl / dpiRatioX, pt / dpiRatioY};
                         g_ourDCRT->DrawTextLayout(drawPt, synthPyLayout, pyBrush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    }
+
+                    // WeType's inline preedit cursor is not always present in
+                    // the captured DirectWrite frame. Draw a native-looking
+                    // blinking caret at the end of the pinyin row.
+                    if ((GetTickCount64() % 1000ULL) < 500ULL) {
+                        float caretX = pl + pyContentW;
+                        if (pyCount > 0) caretX = pl + std::max(0.0f, pyRight - pyLeft);
+                        const float caretTop = pt + 1.0f * uiScale;
+                        const float caretBottom = pt + ssfPinyinH;
+                        g_ourDCRT->DrawLine(
+                            D2D1::Point2F(caretX / dpiRatioX, caretTop / dpiRatioY),
+                            D2D1::Point2F(caretX / dpiRatioX, caretBottom / dpiRatioY),
+                            pyBrush, std::max(1.0f, uiScale));
                     }
                 }
                 if (pyBrush) pyBrush->Release();

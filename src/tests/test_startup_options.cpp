@@ -31,6 +31,28 @@ int wmain() {
         return 1;
     }
 
-    std::wcout << L"[PASS] startup visibility and autostart command-line tests\n";
+    const std::wstring installed_path = LR"(C:\Program Files\WeType Skin)";
+    const std::wstring matching_command =
+        LR"("C:\Program Files\WeType Skin\WeTypeSkinMgr.exe" --autostart)";
+    const std::wstring other_install_command =
+        LR"("C:\Users\Alice\AppData\Local\Programs\WeType Skin Manager\WeTypeSkinMgr.exe" --autostart)";
+    const std::wstring unquoted_matching_command =
+        LR"(C:\Tools\WeTypeSkin\WeTypeSkinMgr.exe --autostart)";
+
+    if (!wetype_skin::AutostartCommandTargetsInstallation(matching_command, installed_path)) {
+        std::wcerr << L"[FAIL] matching autostart command must target the installation\n";
+        return 1;
+    }
+    if (wetype_skin::AutostartCommandTargetsInstallation(other_install_command, installed_path)) {
+        std::wcerr << L"[FAIL] another installation must not match the requested cleanup path\n";
+        return 1;
+    }
+    if (!wetype_skin::AutostartCommandTargetsInstallation(
+            unquoted_matching_command, LR"(C:/Tools/WeTypeSkin/)")) {
+        std::wcerr << L"[FAIL] unquoted command and slash variants must match\n";
+        return 1;
+    }
+
+    std::wcout << L"[PASS] startup visibility, command-line, and scoped cleanup tests\n";
     return 0;
 }

@@ -75,10 +75,10 @@ bool ImGuiRenderer::Initialize() {
     const ImVec4 surface = ImVec4(1.000f, 1.000f, 1.000f, 1.0f);
     const ImVec4 border = ImVec4(0.835f, 0.875f, 0.925f, 1.0f);
     const ImVec4 text = ImVec4(0.118f, 0.161f, 0.216f, 1.0f);
-    const ImVec4 secondary = ImVec4(0.365f, 0.439f, 0.525f, 1.0f);
-    const ImVec4 primary = ImVec4(0.145f, 0.388f, 0.922f, 1.0f);
-    const ImVec4 primary_hover = ImVec4(0.098f, 0.322f, 0.820f, 1.0f);
-    const ImVec4 primary_active = ImVec4(0.075f, 0.255f, 0.675f, 1.0f);
+    const ImVec4 secondary = ImVec4(0.420f, 0.510f, 0.600f, 1.0f);
+    const ImVec4 primary = ImVec4(0.400f, 0.800f, 1.000f, 1.0f); // #66CCFF
+    const ImVec4 primary_hover = ImVec4(0.290f, 0.710f, 0.930f, 1.0f);
+    const ImVec4 primary_active = ImVec4(0.200f, 0.600f, 0.830f, 1.0f);
     const ImVec4 input = ImVec4(0.973f, 0.980f, 0.992f, 1.0f);
     style.Colors[ImGuiCol_WindowBg] = canvas;
     style.Colors[ImGuiCol_ChildBg] = surface;
@@ -92,9 +92,9 @@ bool ImGuiRenderer::Initialize() {
     style.Colors[ImGuiCol_Button] = primary;
     style.Colors[ImGuiCol_ButtonHovered] = primary_hover;
     style.Colors[ImGuiCol_ButtonActive] = primary_active;
-    style.Colors[ImGuiCol_Header] = ImVec4(0.875f, 0.922f, 0.988f, 1.0f);
-    style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.820f, 0.886f, 0.980f, 1.0f);
-    style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.760f, 0.847f, 0.969f, 1.0f);
+    style.Colors[ImGuiCol_Header] = ImVec4(0.855f, 0.941f, 0.980f, 1.0f);
+    style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.760f, 0.902f, 0.973f, 1.0f);
+    style.Colors[ImGuiCol_HeaderActive] = ImVec4(0.650f, 0.851f, 0.953f, 1.0f);
     style.Colors[ImGuiCol_CheckMark] = primary;
 
     // Setup platform/renderer backends
@@ -116,6 +116,7 @@ bool ImGuiRenderer::Initialize() {
 void ImGuiRenderer::Shutdown() {
     if (!initialized_) return;
 
+    ClearPreviewTexture();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
@@ -169,6 +170,7 @@ bool ImGuiRenderer::CreateDeviceAndSwapChain() {
 }
 
 void ImGuiRenderer::CleanupDeviceAndSwapChain() {
+    ClearPreviewTexture();
     if (context_) {
         context_->ClearState();
         context_->Release();
@@ -182,6 +184,57 @@ void ImGuiRenderer::CleanupDeviceAndSwapChain() {
         device_->Release();
         device_ = nullptr;
     }
+}
+
+bool ImGuiRenderer::UpdatePreviewTexture(const std::vector<uint8_t>& bgra_pixels,
+                                         uint32_t width, uint32_t height) {
+    if (!device_ || width == 0 || height == 0 ||
+        bgra_pixels.size() != static_cast<size_t>(width) * height * 4) {
+        return false;
+    }
+
+    ClearPreviewTexture();
+
+    D3D11_TEXTURE2D_DESC texture_desc{};
+    texture_desc.Width = width;
+    texture_desc.Height = height;
+    texture_desc.MipLevels = 1;
+    texture_desc.ArraySize = 1;
+    texture_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.Usage = D3D11_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initial_data{};
+    initial_data.pSysMem = bgra_pixels.data();
+    initial_data.SysMemPitch = width * 4;
+
+    ID3D11Texture2D* texture = nullptr;
+    HRESULT hr = device_->CreateTexture2D(&texture_desc, &initial_data, &texture);
+    if (FAILED(hr) || !texture) return false;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC view_desc{};
+    view_desc.Format = texture_desc.Format;
+    view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view_desc.Texture2D.MipLevels = 1;
+    hr = device_->CreateShaderResourceView(texture, &view_desc, &preview_texture_);
+    texture->Release();
+    if (FAILED(hr)) {
+        preview_texture_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void ImGuiRenderer::ClearPreviewTexture() {
+    if (preview_texture_) {
+        preview_texture_->Release();
+        preview_texture_ = nullptr;
+    }
+}
+
+void* ImGuiRenderer::GetPreviewTexture() const {
+    return preview_texture_;
 }
 
 void ImGuiRenderer::Render(std::function<void()> ui_callback) {

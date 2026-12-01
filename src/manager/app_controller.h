@@ -42,6 +42,8 @@ private:
 
     // Skin management
     void ScanSkinsAndUpdateUI();
+    void SaveSkinLibrary();
+    void UpdatePreviewImage();
     void ApplySelectedSkin();
     void DisableSkin();
     void OnSkinComboChanged(int selected_index);

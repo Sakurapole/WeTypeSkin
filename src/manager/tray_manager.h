@@ -27,6 +27,7 @@ public:
     static bool IsAutoStartEnabled();
     static bool SetAutoStartEnabled(bool enabled);
     static bool RemoveAutoStart();
+    static bool RemoveAutoStartForInstallation(const std::wstring& installation_path);
 
     // Get module executable path
     static std::wstring GetExecutablePath();

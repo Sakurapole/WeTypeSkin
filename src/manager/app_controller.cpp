@@ -2,6 +2,9 @@
 #include "tray_manager.h"
 #include "imgui_renderer.h"
 #include "common/skin_ipc.h"
+#include "config_manager.h"
+#include "preview_utils.h"
+#include "skin_library.h"
 #include "ssf/ssf_parser.h"
 #include <imgui.h>
 #include <imgui_impl_win32.h>
@@ -75,6 +78,13 @@ struct AppState {
     bool has_preview_skin = false;
     std::wstring status_message = L"就绪：请选择一个皮肤文件";
     int selected_skin_index = -1;
+    std::unique_ptr<ConfigManager> config;
+    uint32_t preview_width = 0;
+    uint32_t preview_height = 0;
+    float preview_pinyin_x = 20.0f;
+    float preview_pinyin_y = 20.0f;
+    float preview_candidate_x = 20.0f;
+    float preview_candidate_y = 70.0f;
 
     // IPC & Hook state
     HANDLE h_shared_map = nullptr;
@@ -219,6 +229,7 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance, bool start_hidden) {
 
     // Initialize IPC
     g_state.app_dir = GetModuleDir(nullptr);
+    g_state.config = std::make_unique<ConfigManager>(g_state.app_dir);
     g_state.h_shared_map = CreateFileMappingW(
         INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
         0, sizeof(SharedSkinConfig), kSharedMemName);
@@ -257,7 +268,7 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance, bool start_hidden) {
         0, wc.lpszClassName,
         L"WeType Skin Manager - 异形皮肤引擎",
         WS_OVERLAPPEDWINDOW | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 800, 700,
+         CW_USEDEFAULT, CW_USEDEFAULT, 1200, 1040,
         nullptr, nullptr, hInstance, this);
 
     if (!hwnd_main_) return false;
@@ -447,17 +458,9 @@ void WeTypeSkinApp::RenderMainUI() {
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
 
-    // Header ---------------------------------------------------------------
-    ImGui::BeginChild("Header", ImVec2(0, 68), false,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::TextUnformatted("WeType 皮肤管理器");
-    ImGui::TextDisabled("管理 .ssf 皮肤预览、应用与候选框渲染");
-    ImGui::EndChild();
-
-    ImGui::Spacing();
-
     // Skin selection card --------------------------------------------------
-    ImGui::BeginChild("SkinSelectionCard", ImVec2(0, 104), true);
+    ImGui::BeginChild("SkinSelectionCard", ImVec2(0, 136), true,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::TextUnformatted("选择皮肤");
     ImGui::TextDisabled("选择一个 .ssf 文件，预览信息会立即更新");
     ImGui::Spacing();
@@ -490,7 +493,10 @@ void WeTypeSkinApp::RenderMainUI() {
         OnSkinComboChanged(g_state.selected_skin_index);
     }
     ImGui::SameLine();
-    if (ImGui::Button("浏览 .ssf", ImVec2(browse_width, 0))) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.950f, 0.980f, 1.000f, 1.0f));
+    const bool browse_clicked = ImGui::Button("浏览 .ssf", ImVec2(browse_width, 0));
+    ImGui::PopStyleColor();
+    if (browse_clicked) {
         BrowseSkinFile();
     }
     ImGui::EndChild();
@@ -498,12 +504,42 @@ void WeTypeSkinApp::RenderMainUI() {
     ImGui::Spacing();
 
     // Preview card ---------------------------------------------------------
-    ImGui::BeginChild("PreviewCard", ImVec2(0, -182), true);
+    ImGui::BeginChild("PreviewCard", ImVec2(0, -182), true,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::TextUnformatted("皮肤预览");
-    ImGui::TextDisabled("当前选中皮肤的基本信息");
+    ImGui::TextDisabled("当前选中皮肤的效果与基本信息");
     ImGui::Separator();
 
     if (g_state.has_preview_skin) {
+        if (imgui_ && imgui_->GetPreviewTexture() != nullptr) {
+            const float image_width = static_cast<float>(g_state.preview_width);
+            const float image_height = static_cast<float>(g_state.preview_height);
+            ImGui::BeginChild("PreviewCanvas", ImVec2(0, image_height + 18.0f), true,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::SetCursorPosX(std::max(0.0f,
+                (ImGui::GetContentRegionAvail().x - image_width) * 0.5f));
+            const ImVec2 canvas_pos = ImGui::GetCursorScreenPos();
+            ImGui::Image(reinterpret_cast<ImTextureID>(imgui_->GetPreviewTexture()),
+                         ImVec2(image_width, image_height));
+
+            ImDrawList* draw_list = ImGui::GetWindowDrawList();
+            const auto to_color = [](const D2D1_COLOR_F& color) {
+                return ImGui::ColorConvertFloat4ToU32(
+                    ImVec4(color.r, color.g, color.b, 1.0f));
+            };
+            draw_list->AddText(ImVec2(canvas_pos.x + g_state.preview_pinyin_x,
+                                      canvas_pos.y + g_state.preview_pinyin_y),
+                               to_color(g_state.preview_skin.pinyinColor), "ce si");
+            draw_list->AddText(ImVec2(canvas_pos.x + g_state.preview_candidate_x,
+                                      canvas_pos.y + g_state.preview_candidate_y),
+                               to_color(g_state.preview_skin.zhongwenFirstColor), "1测试");
+            draw_list->AddText(ImVec2(canvas_pos.x + g_state.preview_candidate_x + 58.0f,
+                                      canvas_pos.y + g_state.preview_candidate_y),
+                               to_color(g_state.preview_skin.zhongwenColor), "2测速   3册子   4册丝   5测丝");
+            ImGui::EndChild();
+            ImGui::Spacing();
+        }
+
         if (ImGui::BeginTable("SkinMetadata", 2,
                               ImGuiTableFlags_SizingStretchProp |
                                   ImGuiTableFlags_BordersInnerV |
@@ -543,7 +579,8 @@ void WeTypeSkinApp::RenderMainUI() {
     ImGui::Spacing();
 
     // Action and status card ----------------------------------------------
-    ImGui::BeginChild("ActionCard", ImVec2(0, 148), true);
+    ImGui::BeginChild("ActionCard", ImVec2(0, 148), true,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::TextUnformatted("操作");
     ImGui::SameLine(ImGui::GetContentRegionAvail().x - 156.0f);
     bool autostart = TrayManager::IsAutoStartEnabled();
@@ -554,7 +591,10 @@ void WeTypeSkinApp::RenderMainUI() {
     }
 
     ImGui::Spacing();
-    if (ImGui::Button("应用皮肤", ImVec2(150, 40))) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.950f, 0.980f, 1.000f, 1.0f));
+    const bool apply_clicked = ImGui::Button("应用皮肤", ImVec2(150, 40));
+    ImGui::PopStyleColor();
+    if (apply_clicked) {
         ApplySelectedSkin();
     }
     ImGui::SameLine();
@@ -593,19 +633,44 @@ void WeTypeSkinApp::ScanSkinsAndUpdateUI() {
     scan_dir(g_state.app_dir + L"\\skins");
     scan_dir(g_state.app_dir + L"\\..\\skins");
 
+    if (g_state.config) {
+        const int saved_count = std::clamp(
+            g_state.config->GetInt(L"SkinLibrary", L"Count", 0), 0, 4096);
+        for (int index = 0; index < saved_count; ++index) {
+            const std::wstring path = g_state.config->GetString(
+                L"SkinLibrary", L"Path" + std::to_wstring(index));
+            if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                AddUniqueSkinPath(g_state.skin_files, path);
+            }
+        }
+    }
+
     if (!g_state.skin_files.empty()) {
         g_state.selected_skin_index = 0;
+        if (!g_state.current_ssf_path.empty()) {
+            for (size_t index = 0; index < g_state.skin_files.size(); ++index) {
+                if (_wcsicmp(g_state.skin_files[index].c_str(),
+                             g_state.current_ssf_path.c_str()) == 0) {
+                    g_state.selected_skin_index = static_cast<int>(index);
+                    break;
+                }
+            }
+        }
         std::wstring err;
-        LoadSsfSkin(g_state.skin_files[0], g_state.preview_skin, &err);
+        LoadSsfSkin(g_state.skin_files[g_state.selected_skin_index], g_state.preview_skin, &err);
         g_state.has_preview_skin = err.empty();
-        g_state.current_ssf_path = g_state.skin_files[0];
+        g_state.current_ssf_path = g_state.skin_files[g_state.selected_skin_index];
         if (!g_state.has_preview_skin) {
             SetStatus(L"加载皮肤失败：" + err);
         }
+        UpdatePreviewImage();
     } else {
         g_state.selected_skin_index = -1;
         g_state.has_preview_skin = false;
         g_state.current_ssf_path.clear();
+        if (imgui_) imgui_->ClearPreviewTexture();
+        g_state.preview_width = 0;
+        g_state.preview_height = 0;
         SetStatus(L"未找到 .ssf 皮肤文件，请点击“浏览 .ssf...”选择");
     }
 }
@@ -619,6 +684,9 @@ void WeTypeSkinApp::OnSkinComboChanged(int selected_index) {
     SsfSkin skin;
     if (!LoadSsfSkin(g_state.skin_files[selected_index], skin, &err)) {
         g_state.has_preview_skin = false;
+        if (imgui_) imgui_->ClearPreviewTexture();
+        g_state.preview_width = 0;
+        g_state.preview_height = 0;
         SetStatus(L"加载皮肤失败：" + err);
         return;
     }
@@ -626,6 +694,7 @@ void WeTypeSkinApp::OnSkinComboChanged(int selected_index) {
     g_state.preview_skin = std::move(skin);
     g_state.has_preview_skin = true;
     g_state.current_ssf_path = g_state.skin_files[selected_index];
+    UpdatePreviewImage();
     SetStatus(L"已加载皮肤：" + g_state.preview_skin.skinName);
 }
 
@@ -648,16 +717,71 @@ void WeTypeSkinApp::BrowseSkinFile() {
     }
 
     const std::wstring selected_path = file_buffer;
-    const auto existing = std::find(g_state.skin_files.begin(),
-                                    g_state.skin_files.end(), selected_path);
-    if (existing == g_state.skin_files.end()) {
-        g_state.skin_files.push_back(selected_path);
+    const bool added = AddUniqueSkinPath(g_state.skin_files, selected_path);
+    if (added) {
+        SaveSkinLibrary();
     }
 
-    const auto selected = std::find(g_state.skin_files.begin(),
-                                    g_state.skin_files.end(), selected_path);
+    const auto selected = std::find_if(g_state.skin_files.begin(), g_state.skin_files.end(),
+        [&selected_path](const std::wstring& path) {
+            return _wcsicmp(path.c_str(), selected_path.c_str()) == 0;
+        });
     g_state.selected_skin_index = static_cast<int>(selected - g_state.skin_files.begin());
     OnSkinComboChanged(g_state.selected_skin_index);
+}
+
+void WeTypeSkinApp::SaveSkinLibrary() {
+    if (!g_state.config) return;
+    g_state.config->SetInt(L"SkinLibrary", L"Count",
+                           static_cast<int>(g_state.skin_files.size()));
+    for (size_t index = 0; index < g_state.skin_files.size(); ++index) {
+        g_state.config->SetString(L"SkinLibrary", L"Path" + std::to_wstring(index),
+                                  g_state.skin_files[index]);
+    }
+}
+
+void WeTypeSkinApp::UpdatePreviewImage() {
+    if (!imgui_ || !g_state.has_preview_skin) return;
+    SkinImage preview_image;
+    if (!BuildSkinPreviewImage(g_state.preview_skin, preview_image, 900)) {
+        imgui_->ClearPreviewTexture();
+        g_state.preview_width = 0;
+        g_state.preview_height = 0;
+        g_state.preview_pinyin_x = 20.0f;
+        g_state.preview_pinyin_y = 20.0f;
+        g_state.preview_candidate_x = 20.0f;
+        g_state.preview_candidate_y = 70.0f;
+        return;
+    }
+
+    const uint32_t image_width = preview_image.width;
+    const uint32_t image_height = preview_image.height;
+    if (imgui_->UpdatePreviewTexture(preview_image.pixels, image_width, image_height)) {
+        g_state.preview_width = image_width;
+        g_state.preview_height = image_height;
+        const SkinScheme* scheme = g_state.preview_skin.BestHorizontalScheme();
+        const float scale = 1.0f;
+        if (scheme && scheme->isSplit) {
+            const float pyHeight = static_cast<float>(
+                std::max(scheme->pinyinPic.height,
+                    static_cast<uint32_t>(std::max(0, scheme->pinyinMarge.top +
+                        scheme->pinyinMarge.bottom)) +
+                    static_cast<uint32_t>(g_state.preview_skin.fontSize * 1.22f + 0.5f)));
+            g_state.preview_pinyin_x = scheme->pinyinMarge.left * scale;
+            g_state.preview_pinyin_y = scheme->pinyinMarge.top * scale;
+            g_state.preview_candidate_x = scheme->zhongwenMarge.left * scale;
+            g_state.preview_candidate_y = pyHeight * scale +
+                                          scheme->zhongwenMarge.top * scale;
+        } else if (scheme) {
+            const float fontHeight = g_state.preview_skin.fontSize * 1.22f * scale;
+            g_state.preview_pinyin_x = scheme->pinyinMarge.left * scale;
+            g_state.preview_pinyin_y = scheme->pinyinMarge.top * scale;
+            g_state.preview_candidate_x = scheme->zhongwenMarge.left * scale;
+            g_state.preview_candidate_y =
+                (scheme->pinyinMarge.top + scheme->pinyinMarge.bottom +
+                 scheme->zhongwenMarge.top) * scale + fontHeight;
+        }
+    }
 }
 
 void WeTypeSkinApp::SetStatus(const std::wstring& message) {
