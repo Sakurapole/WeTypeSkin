@@ -210,7 +210,7 @@ WeTypeSkinApp::~WeTypeSkinApp() {
     }
 }
 
-bool WeTypeSkinApp::Initialize(HINSTANCE hInstance) {
+bool WeTypeSkinApp::Initialize(HINSTANCE hInstance, bool start_hidden) {
     hinstance_ = hInstance;
     g_app_instance = this;
 
@@ -273,6 +273,11 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance) {
     if (!tray_->AddTrayIcon(L"WeType Skin Manager")) {
         return false;
     }
+    // Migrate existing users from the old registry value (bare EXE path) to
+    // the quiet startup command line without changing whether autostart is on.
+    if (TrayManager::IsAutoStartEnabled()) {
+        TrayManager::SetAutoStartEnabled(true);
+    }
 
     // Load disk config and skins
     bool enabled = false;
@@ -286,7 +291,7 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance) {
     ScanSkinsAndUpdateUI();
     SetTimer(hwnd_main_, kHookWatchdogTimerId, 600, nullptr);
 
-    ShowWindow(hwnd_main_, SW_SHOW);
+    ShowWindow(hwnd_main_, start_hidden ? SW_HIDE : SW_SHOW);
     UpdateWindow(hwnd_main_);
 
     return true;

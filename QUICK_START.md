@@ -31,7 +31,7 @@ The app starts with an empty local `skins/` folder unless you add skin files. Th
 3. Click **Apply Skin**. The status area reports whether the manager attached to the WeType renderer or is waiting for it to start.
 4. To restore the original candidate window, click **Disable Skin**.
 
-The manager can minimize to the notification area. Closing the window hides it to the tray; choose **Exit** from the tray menu to quit. Autostart is optional and applies to the current Windows user.
+The manager can minimize to the notification area. Closing the window hides it to the tray; choose **Exit** from the tray menu to quit. Autostart is optional and applies to the current Windows user. At sign-in it starts quietly in the tray without opening the main window; click the tray icon or choose **Show** to open it.
 
 ## Validate a skin from the command line
 

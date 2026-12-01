@@ -1,5 +1,6 @@
 #include "tray_manager.h"
 #include "common/skin_ipc.h"
+#include "startup_options.h"
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <winreg.h>
@@ -117,9 +118,10 @@ bool TrayManager::SetAutoStartEnabled(bool enabled) {
     if (enabled) {
         std::wstring exePath = GetExecutablePath();
         if (!exePath.empty()) {
+            const std::wstring command_line = BuildAutostartCommandLine(exePath);
             success = RegSetValueExW(hKey, L"WeTypeSkinMgr", 0, REG_SZ,
-                                     reinterpret_cast<const BYTE*>(exePath.c_str()),
-                                     (exePath.size() + 1) * sizeof(wchar_t)) == ERROR_SUCCESS;
+                                     reinterpret_cast<const BYTE*>(command_line.c_str()),
+                                     static_cast<DWORD>((command_line.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
         }
     } else {
         success = RegDeleteValueW(hKey, L"WeTypeSkinMgr") == ERROR_SUCCESS ||

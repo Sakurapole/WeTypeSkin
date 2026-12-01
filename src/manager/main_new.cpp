@@ -1,5 +1,6 @@
 #include "app_controller.h"
 #include "ssf/ssf_parser.h"
+#include "startup_options.h"
 #include <shellapi.h>
 #include <cstdlib>
 
@@ -9,6 +10,7 @@
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const bool start_hidden = wetype_skin::ShouldStartHidden(argc, argv);
 
     // CLI mode: verify SSF file
     if (argv && argc >= 3 && wcscmp(argv[1], L"--verify") == 0) {
@@ -23,7 +25,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     // GUI mode: modern ImGUI + tray interface
     wetype_skin::WeTypeSkinApp app;
-    if (!app.Initialize(hInstance)) {
+    if (!app.Initialize(hInstance, start_hidden)) {
         MessageBoxW(nullptr, L"Failed to initialize WeType Skin Manager UI", L"Error", MB_ICONERROR);
         return 1;
     }

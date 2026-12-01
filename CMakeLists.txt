@@ -8,6 +8,8 @@ if(POLICY CMP0141)
 endif()
 project(WeTypeSkin LANGUAGES CXX)
 
+enable_testing()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -124,6 +126,12 @@ target_link_libraries(test_ssf_and_9slice PRIVATE
     ole32
     windowscodecs
 )
+
+add_executable(test_startup_options
+    src/tests/test_startup_options.cpp
+)
+target_include_directories(test_startup_options PRIVATE src)
+add_test(NAME startup_options COMMAND test_startup_options)
 
 # Make the built application self-contained for the QUICK_START.md launch command.
 # The manager searches beside the executable for skins/ and the hook DLL.

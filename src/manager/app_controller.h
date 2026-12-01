@@ -15,7 +15,7 @@ public:
     ~WeTypeSkinApp();
 
     // Initialize application (window, tray, ImGUI, IPC)
-    bool Initialize(HINSTANCE hInstance);
+    bool Initialize(HINSTANCE hInstance, bool start_hidden = false);
 
     // Main message loop - run until quit requested
     int RunMessageLoop();

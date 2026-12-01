@@ -8,6 +8,7 @@ Windows desktop utility for previewing and applying Sogou/WeType `.ssf` candidat
 - Preview skin name, author, font, and font size.
 - Apply or disable the custom candidate-window skin.
 - Minimize to the system tray and optionally start with the current Windows user.
+- Autostart launches quietly to the system tray without opening the main window.
 - Validate SSF files from the command line and render sample 9-slice previews.
 
 > This repository does not include third-party `.ssf` skin files. Add skins you have permission to use to `skins/`, or select them with **Browse .ssf**.
