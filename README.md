@@ -1,54 +1,90 @@
 # WeType Skin Manager
 
-Windows desktop utility for previewing and applying Sogou/WeType `.ssf` candidate-window skins. The manager is a native Win32 application rendered with Dear ImGui and Direct3D 11; the rendering hook and SSF parser are built as separate components.
+**WeType Skin Manager 是一个为微信输入法适配搜狗输入法 `.ssf` 格式皮肤的 Windows 桌面工具。**它解析 `.ssf` 皮肤资源，并通过渲染 Hook 将候选窗皮肤效果应用到微信输入法。
 
-## Features
+<p align="center">
+  <img src="docs/images/wetypeskin-manager-preview.png" alt="WeType Skin Manager 运行截图" width="100%">
+</p>
 
-- Scan the local `skins/` directory and select `.ssf` files, or browse for a skin elsewhere.
-- Preview skin name, author, font, and font size.
-- Apply or disable the custom candidate-window skin.
-- Minimize to the system tray and optionally start with the current Windows user.
-- Autostart launches quietly to the system tray without opening the main window.
-- Validate SSF files from the command line and render sample 9-slice previews.
+> 本项目提供的是微信输入法侧的 `.ssf` 格式适配与渲染能力，不是搜狗输入法本身，也不附带第三方皮肤文件。请使用你有权使用的 `.ssf` 文件。
 
-> This repository does not include third-party `.ssf` skin files. Add skins you have permission to use to `skins/`, or select them with **Browse .ssf**.
+## 功能
 
-## Requirements
+- 从皮肤列表选择已管理的 `.ssf` 文件，也可以浏览并添加其他位置的皮肤。
+- 预览皮肤候选窗效果以及名称、作者、字体和字号信息。
+- 将选中皮肤应用到微信输入法候选窗，或禁用皮肤并恢复默认效果。
+- 通过系统托盘管理程序窗口，并可设置当前 Windows 用户登录时启动。
+- 开机自启动时静默进入托盘，不自动打开主窗口。
+- 从命令行校验 `.ssf` 文件，并运行离线解析与九宫格渲染测试。
+
+## 安装
+
+从 [GitHub Releases](https://github.com/Sakurapole/WeTypeSkin/releases) 下载 Windows x64 安装程序。默认按当前用户安装到：
+
+```text
+%LocalAppData%\Programs\WeType Skin Manager
+```
+
+安装程序支持自定义目录，并提供开始菜单快捷方式、可选桌面快捷方式和安装后启动选项。项目不打包或分发第三方 `.ssf` 皮肤；安装后可通过“浏览 .ssf”添加皮肤。
+
+## 从源码构建
+
+### 环境要求
 
 - Windows 10/11 x64
-- Visual Studio 2022 with the Desktop development with C++ workload and Windows SDK
-- CMake 3.20 or later
-- Network access on the first configure/build to fetch Dear ImGui through CMake FetchContent
+- Visual Studio 2022，并安装“使用 C++ 的桌面开发”和 Windows SDK
+- CMake 3.20 或更高版本
+- 首次配置时需要联网获取 Dear ImGui
 
-## Build
-
-From PowerShell at the repository root:
+在仓库根目录的 PowerShell 中运行：
 
 ```powershell
 .\build.ps1 -Config Release
 ```
 
-The executable and hook DLL are written to `build\bin\`:
+程序和 Hook DLL 输出到 `build\bin\`：
 
 ```powershell
 .\build\bin\WeTypeSkinMgr.exe
 ```
 
-The build script also supports a clean rebuild:
+清理并重新构建：
 
 ```powershell
 .\build.ps1 -Clean -Rebuild -Config Release
 ```
 
-## Validate a skin
+### 构建 Windows 安装程序
+
+安装 Inno Setup 6 后运行：
+
+```powershell
+.\installer\build-installer.ps1
+```
+
+安装包生成于 `build\installer\WeTypeSkinMgr-0.1.1-setup.exe`。如 Inno Setup 安装在自定义位置，可将 `INNO_SETUP_COMPILER` 设置为 `ISCC.exe` 的完整路径。
+
+## 使用 `.ssf` 皮肤
+
+1. 启动 WeType Skin Manager。
+2. 在皮肤列表中选择已有皮肤，或点击“浏览 .ssf”选择文件并添加到管理列表。
+3. 查看预览效果和皮肤基本信息。
+4. 点击“应用皮肤”，并打开微信输入法候选窗查看效果。
+5. 点击“禁用皮肤”可恢复默认候选窗效果。
+
+程序会扫描安装目录旁的 `skins/` 目录。仓库不包含第三方 `.ssf` 文件；请将有权使用的皮肤放入该目录，或使用程序内浏览功能添加。
+
+## 校验与测试
+
+校验单个皮肤文件：
 
 ```powershell
 .\build\bin\WeTypeSkinMgr.exe --verify ".\skins\my-skin.ssf"
 ```
 
-Exit code `0` means the skin was loaded; exit code `2` means it could not be loaded.
+退出码 `0` 表示成功加载，退出码 `2` 表示加载失败。
 
-The offline parser/renderer test accepts a skin file and output directory:
+离线解析与九宫格渲染测试：
 
 ```powershell
 New-Item -ItemType Directory -Force .\build\preview_out | Out-Null
@@ -57,19 +93,24 @@ New-Item -ItemType Directory -Force .\build\preview_out | Out-Null
   ".\build\preview_out"
 ```
 
-## Repository layout
+运行自动化测试：
 
-```text
-src/common/   Shared IPC and configuration definitions
-src/hook/     Candidate-window rendering hook DLL
-src/manager/  Win32 tray manager, ImGui UI, and D3D11 renderer
-src/ssf/      SSF parser, image loading, and decompression
-src/tests/    SSF validation and 9-slice rendering test
-skins/        Local skin files (not tracked by Git)
+```powershell
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-Generated build output, local settings, logs, and `.ssf` files are excluded from Git.
+## 项目结构
 
-## License
+```text
+src/common/   共享 IPC 与配置定义
+src/hook/     候选窗皮肤渲染 Hook DLL
+src/manager/  Win32 托盘程序、ImGui 界面与 D3D11 渲染器
+src/ssf/      SSF 解析、图像加载与解压
+src/tests/    SSF、渲染及界面辅助逻辑测试
+installer/    Inno Setup 安装程序定义与构建脚本
+skins/        本地皮肤目录；第三方皮肤文件不纳入 Git
+```
 
-No license has been specified for this repository yet. Until a license is added, no license to reuse or redistribute this code is granted. Dear ImGui is fetched separately at build time and remains subject to its upstream license.
+## 许可与皮肤版权
+
+本仓库尚未声明项目代码许可证，因此目前未授予代码再使用或再分发许可。Dear ImGui 在构建时单独获取，并遵循其上游许可证。第三方 `.ssf` 皮肤的版权和使用条件由各自权利人决定；本项目不附带这些皮肤文件。
