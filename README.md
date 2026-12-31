@@ -19,7 +19,14 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/Sakurapole/WeTypeSkin/releases) 下载 Windows x64 安装程序。默认按当前用户安装到：
+从 [GitHub Releases](https://github.com/Sakurapole/WeTypeSkin/releases) 下载与**微信输入法渲染进程**架构一致的版本。可在任务管理器的“详细信息”页启用“体系结构”列，查看 `wetype_renderer.exe`。
+
+| 使用环境 | 下载文件名中的架构 |
+| --- | --- |
+| Windows 11 ARM64，运行原生 ARM64 微信输入法 | `arm64` |
+| Windows 10/11 x64，或 Windows 11 ARM64 上运行 x64 版微信输入法 | `x64` |
+
+选择 `-setup.exe` 安装，或完整解压 `-portable.zip` 后运行 `WeTypeSkinMgr.exe`。请将同一包内的管理器和 `WeTypeSkinHook.dll` 放在一起。切换版本前请先从托盘退出管理器。两个架构共用安装目录，默认按当前用户安装到
 
 ```text
 %LocalAppData%\Programs\WeType Skin Manager
@@ -31,21 +38,23 @@
 
 ### 环境要求
 
-- Windows 10/11 x64
-- Visual Studio 2022，并安装“使用 C++ 的桌面开发”和 Windows SDK
-- CMake 3.20 或更高版本
+- Windows x64 或 ARM64 开发机
+- Visual Studio 2022 或 2026，安装“使用 C++ 的桌面开发”和 Windows SDK。构建 ARM64 版时还需安装 MSVC C++ ARM64 构建工具，支持从 x64 交叉编译
+- 支持所用 Visual Studio 版本的 CMake（VS 2022 需要 3.21+，VS 2026 需要 4.2+）
 - 首次配置时需要联网获取 Dear ImGui
 
 在仓库根目录的 PowerShell 中运行：
 
 ```powershell
-.\build.ps1 -Config Release
+.\build.ps1 -Config Release                # 默认 x64
+.\build.ps1 -Config Release -Arch ARM64
 ```
 
-程序和 Hook DLL 输出到 `build\bin\`：
+程序和 Hook DLL 分别输出到 `build\bin\` 和 `build-arm64\bin\`。请在对应架构的 Windows 上运行。
 
 ```powershell
 .\build\bin\WeTypeSkinMgr.exe
+.\build-arm64\bin\WeTypeSkinMgr.exe
 ```
 
 清理并重新构建：
@@ -56,13 +65,14 @@
 
 ### 构建 Windows 安装程序
 
-安装 Inno Setup 6 后运行：
+安装 Inno Setup 6.3 或更高的 6.x 版本后，按需选择构建命令。
 
 ```powershell
 .\installer\build-installer.ps1
+.\installer\build-installer.ps1 -Arch ARM64
 ```
 
-安装包生成于 `build\installer\WeTypeSkinMgr-0.1.1-setup.exe`。如 Inno Setup 安装在自定义位置，可将 `INNO_SETUP_COMPILER` 设置为 `ISCC.exe` 的完整路径。
+安装程序和免安装 ZIP 分别生成于 `build\installer\`（x64）和 `build-arm64\installer\`（ARM64）。文件名包含版本号和架构。已完成对应架构的 Release 构建时可加 `-SkipBuild`。脚本打包前会校验管理器和 DLL 的 PE 架构。如 Inno Setup 安装在自定义位置，可将 `INNO_SETUP_COMPILER` 设置为 `ISCC.exe` 的完整路径。
 
 ## 使用 `.ssf` 皮肤
 
@@ -75,6 +85,8 @@
 程序会扫描安装目录旁的 `skins/` 目录。仓库不包含第三方 `.ssf` 文件；请将有权使用的皮肤放入该目录，或使用程序内浏览功能添加。
 
 ## 校验与测试
+
+以下命令以 x64 为例。测试 ARM64 产物时，请在 ARM64 Windows 上将路径中的 `build` 换成 `build-arm64`。GitHub Actions 也会分别在两种原生环境中构建并测试安装包。
 
 校验单个皮肤文件：
 

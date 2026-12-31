@@ -28,12 +28,15 @@ endforeach()
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     add_compile_options(/utf-8 /W3 /EHsc)
+    # The installer ships only the manager and hook, including on clean ARM64 systems.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
 # ImGUI: Fetch from GitHub if not already available
 include(FetchContent)
 FetchContent_Declare(imgui
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.89.8.zip
+    URL_HASH SHA256=16b9d46385fb38340691c4dce7cf4547b161866f9c85fa588293df27e1667bfd
     SOURCE_DIR ${CMAKE_BINARY_DIR}/imgui
 )
 FetchContent_MakeAvailable(imgui)
@@ -85,6 +88,7 @@ add_executable(WeTypeSkinMgr WIN32
     src/manager/main_new.cpp
     src/manager/app_controller.cpp
     src/manager/app_controller.h
+    src/manager/renderer_arch.h
     src/manager/tray_manager.cpp
     src/manager/tray_manager.h
     src/manager/imgui_renderer.cpp
@@ -139,6 +143,11 @@ add_executable(test_skin_ui_helpers
 target_include_directories(test_skin_ui_helpers PRIVATE src)
 target_link_libraries(test_skin_ui_helpers PRIVATE wetype_ssf)
 add_test(NAME skin_ui_helpers COMMAND test_skin_ui_helpers)
+
+add_executable(test_renderer_arch src/tests/test_renderer_arch.cpp)
+target_include_directories(test_renderer_arch PRIVATE src)
+add_dependencies(test_renderer_arch WeTypeSkinHook)
+add_test(NAME renderer_arch COMMAND test_renderer_arch "$<TARGET_FILE:WeTypeSkinHook>")
 
 # Make the built application self-contained for the QUICK_START.md launch command.
 # The manager searches beside the executable for skins/ and the hook DLL.

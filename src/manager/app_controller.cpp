@@ -4,6 +4,7 @@
 #include "common/skin_ipc.h"
 #include "config_manager.h"
 #include "preview_utils.h"
+#include "renderer_arch.h"
 #include "skin_library.h"
 #include "ssf/ssf_parser.h"
 #include <imgui.h>
@@ -168,13 +169,23 @@ bool AttachHookToRenderer(std::wstring& status) {
         return false;
     }
 
-    if (g_state.h_installed_hook && g_state.hooked_thread_id == renderer.thread_id) {
+    if (g_state.h_installed_hook && g_state.hooked_thread_id == renderer.thread_id &&
+        g_state.hooked_pid == renderer.process_id) {
         status = L"皮肤已应用并挂载到渲染进程";
         return true;
     }
     if (g_state.h_installed_hook) {
         UnhookWindowsHookEx(g_state.h_installed_hook);
         g_state.h_installed_hook = nullptr;
+    }
+
+    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, renderer.process_id)) {
+        const USHORT machine = ProcessMachine(process);
+        CloseHandle(process);
+        if (const auto* error = RendererArchitectureError(machine)) {
+            status = error;
+            return false;
+        }
     }
 
     g_state.h_installed_hook = SetWindowsHookExW(
@@ -401,8 +412,11 @@ LRESULT WeTypeSkinApp::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if (wParam == kHookWatchdogTimerId && g_state.p_shared_cfg &&
             g_state.p_shared_cfg->enabled != 0) {
             std::wstring status;
-            AttachHookToRenderer(status);
-            if (!status.empty()) SetStatus(status);
+            const bool attached = AttachHookToRenderer(status);
+            if (!status.empty() && status != g_state.status_message) {
+                SetStatus(status);
+                if (tray_) tray_->UpdateTrayIcon(attached ? L"Skin active" : L"Skin pending");
+            }
         }
         return 0;
 
@@ -806,11 +820,12 @@ void WeTypeSkinApp::ApplySelectedSkin() {
     g_state.p_shared_cfg->generation = g_state.generation;
     if (g_state.h_reload_event) SetEvent(g_state.h_reload_event);
     std::wstring hook_status;
-    AttachHookToRenderer(hook_status);
-    SetStatus(L"已应用皮肤：" + g_state.preview_skin.skinName + L"。" + hook_status);
+    const bool attached = AttachHookToRenderer(hook_status);
+    SetStatus(attached ? L"已应用皮肤：" + g_state.preview_skin.skinName + L"。" + hook_status
+                       : hook_status);
 
     if (tray_) {
-        tray_->UpdateTrayIcon(L"Skin active");
+        tray_->UpdateTrayIcon(attached ? L"Skin active" : L"Skin pending");
     }
 }
 

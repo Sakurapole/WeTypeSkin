@@ -18,7 +18,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK WeTypeSkinCallWndProc(int nCod
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         g_hDll = hModule;
-        DisableThreadLibraryCalls(hModule);
+        // The statically linked CRT needs thread attach/detach notifications.
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         wetype_skin::UninstallRendererHooks();
     }

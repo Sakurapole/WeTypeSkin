@@ -108,7 +108,9 @@ bool ExtractSogouChunkArchive(
         std::memcpy(&nameByteLen, buf + off, 4);
         if (nameByteLen == 0 || (nameByteLen % 2) != 0 || static_cast<size_t>(off) + 4 + nameByteLen + 4 > len) continue;
 
-        std::wstring fname(reinterpret_cast<const wchar_t*>(buf + off + 4), nameByteLen / 2);
+        // A packed filename can start at an odd offset. Copy to aligned UTF-16 storage.
+        std::wstring fname(nameByteLen / sizeof(wchar_t), L'\0');
+        std::memcpy(fname.data(), buf + off + 4, nameByteLen);
         auto slash = fname.find_last_of(L"\\/");
         if (slash != std::wstring::npos) fname = fname.substr(slash + 1);
         std::transform(fname.begin(), fname.end(), fname.begin(), ::towlower);

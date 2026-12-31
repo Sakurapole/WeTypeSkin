@@ -1,7 +1,20 @@
 #define AppName "WeType Skin Manager"
-#define AppVersion "0.1.1"
+#define AppVersion "0.1.2"
 #define AppPublisher "Sakurapole"
 #define AppExe "WeTypeSkinMgr.exe"
+
+#ifndef TargetArch
+  #define TargetArch "x64"
+#endif
+#if TargetArch == "arm64"
+  #define BuildRoot "..\build-arm64"
+  #define AllowedArch "arm64"
+#elif TargetArch == "x64"
+  #define BuildRoot "..\build"
+  #define AllowedArch "x64compatible"
+#else
+  #error Unsupported target architecture
+#endif
 
 [Setup]
 AppId={{C5BCA767-591E-4EA4-9D31-71D4976D0C11}
@@ -13,10 +26,10 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=commandline
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
-OutputDir=..\build\installer
-OutputBaseFilename=WeTypeSkinMgr-{#AppVersion}-setup
+ArchitecturesAllowed={#AllowedArch}
+ArchitecturesInstallIn64BitMode={#AllowedArch}
+OutputDir={#BuildRoot}\installer
+OutputBaseFilename=WeTypeSkinMgr-{#AppVersion}-{#TargetArch}-setup
 WizardStyle=modern
 WizardImageFile=assets\wetypeskin-installer-panel.bmp
 WizardImageStretch=no
@@ -32,9 +45,9 @@ ShowLanguageDialog=no
 DisableWelcomePage=no
 ChangesAssociations=no
 ChangesEnvironment=no
-VersionInfoVersion=0.1.1.0
+VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
-VersionInfoDescription={#AppName} Setup
+VersionInfoDescription={#AppName} Setup ({#TargetArch})
 VersionInfoProductName={#AppName}
 
 [Languages]
@@ -45,10 +58,11 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "launchafterinstall"; Description: "安装完成后启动 {#AppName}"; GroupDescription: "安装后："; Flags: checkedonce
 
 [Files]
-Source: "..\build\bin\WeTypeSkinMgr.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\build\bin\WeTypeSkinHook.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildRoot}\bin\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildRoot}\bin\WeTypeSkinHook.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\QUICK_START.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildRoot}\imgui\LICENSE.txt"; DestDir: "{app}"; DestName: "LICENSE-ImGui.txt"; Flags: ignoreversion
 Source: "..\skins\.gitkeep"; DestDir: "{app}\skins"; DestName: ".gitkeep"; Flags: ignoreversion
 
 [Icons]

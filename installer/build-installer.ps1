@@ -1,12 +1,16 @@
 #!/usr/bin/env pwsh
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [ValidateSet('x64', 'ARM64')]
+    [string]$Arch = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
 $InstallerDir = $PSScriptRoot
 $ProjectRoot = Split-Path -Parent $InstallerDir
-$BuildDir = Join-Path $ProjectRoot 'build'
+$Arch = $Arch.ToLowerInvariant()
+$BuildFolder = if ($Arch -eq 'arm64') { 'build-arm64' } else { 'build' }
+$BuildDir = Join-Path $ProjectRoot $BuildFolder
 $BinDir = Join-Path $BuildDir 'bin'
 $OutputDir = Join-Path $BuildDir 'installer'
 $ImageSource = Join-Path $InstallerDir 'assets\wetypeskin-installer-background.jpg'
@@ -20,24 +24,44 @@ function Fail([string]$Message) {
     exit 1
 }
 
+function Assert-PayloadArchitecture([string]$Path) {
+    $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($Path))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5A4D) { Fail "Missing MZ signature: $Path" }
+        $reader.BaseStream.Position = 0x3C
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550) { Fail "Missing PE signature: $Path" }
+        $machine = $reader.ReadUInt16()
+        $expected = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
+        if ($machine -ne $expected) {
+            Fail ("Expected $Arch payload, found PE machine 0x{0:X4} in $Path" -f $machine)
+        }
+    } finally { $reader.Dispose() }
+}
+
 if (-not $SkipBuild) {
-    & (Join-Path $ProjectRoot 'build.ps1') -Config Release
+    & (Join-Path $ProjectRoot 'build.ps1') -Config Release -Arch $Arch
     if ($LASTEXITCODE -ne 0) { Fail 'Release build failed.' }
 }
 
-$RequiredPayload = @(
-    (Join-Path $BinDir 'WeTypeSkinMgr.exe'),
-    (Join-Path $BinDir 'WeTypeSkinHook.dll'),
-    (Join-Path $ProjectRoot 'README.md'),
-    (Join-Path $ProjectRoot 'QUICK_START.md'),
-    (Join-Path $ProjectRoot 'skins\.gitkeep'),
-    $ImageSource,
-    $LanguageFile,
-    $SetupScript
-)
-foreach ($File in $RequiredPayload) {
+# Never archive the whole bin or skins directory: both can contain local user data.
+$Payload = [ordered]@{
+    'WeTypeSkinMgr.exe'  = Join-Path $BinDir 'WeTypeSkinMgr.exe'
+    'WeTypeSkinHook.dll' = Join-Path $BinDir 'WeTypeSkinHook.dll'
+    'README.md'          = Join-Path $ProjectRoot 'README.md'
+    'QUICK_START.md'     = Join-Path $ProjectRoot 'QUICK_START.md'
+    'skins/.gitkeep'     = Join-Path $ProjectRoot 'skins\.gitkeep'
+    'LICENSE-ImGui.txt'  = Join-Path $BuildDir 'imgui\LICENSE.txt'
+}
+foreach ($File in @($Payload.Values) + @($ImageSource, $LanguageFile, $SetupScript)) {
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { Fail "Required payload file is missing: $File" }
 }
+Assert-PayloadArchitecture $Payload['WeTypeSkinMgr.exe']
+Assert-PayloadArchitecture $Payload['WeTypeSkinHook.dll']
+
+$VersionLine = Select-String -LiteralPath $SetupScript -Pattern '^#define AppVersion "([0-9.]+)"'
+if (-not $VersionLine) { Fail "Missing AppVersion in $SetupScript" }
+$Version = $VersionLine.Matches[0].Groups[1].Value
 
 try {
     Add-Type -AssemblyName System.Drawing
@@ -89,9 +113,21 @@ if (-not $Compiler) {
 }
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-& $Compiler $SetupScript
+& $Compiler "/DTargetArch=$Arch" $SetupScript
 if ($LASTEXITCODE -ne 0) { Fail "Inno Setup compilation failed with exit code $LASTEXITCODE." }
 
-$Installer = Join-Path $OutputDir 'WeTypeSkinMgr-0.1.1-setup.exe'
+$Installer = Join-Path $OutputDir "WeTypeSkinMgr-$Version-$Arch-setup.exe"
 if (-not (Test-Path -LiteralPath $Installer -PathType Leaf)) { Fail "Compiler completed but expected output was not found: $Installer" }
 Write-Host "Installer created: $Installer" -ForegroundColor Green
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$Portable = Join-Path $OutputDir "WeTypeSkinMgr-$Version-$Arch-portable.zip"
+$archive = [System.IO.Compression.ZipArchive]::new(
+    [System.IO.File]::Create($Portable), [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($entry in $Payload.GetEnumerator()) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive, $entry.Value, $entry.Key) | Out-Null
+    }
+} finally { $archive.Dispose() }
+Write-Host "Portable archive created: $Portable" -ForegroundColor Green

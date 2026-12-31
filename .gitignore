@@ -1,5 +1,6 @@
 # Generated CMake/MSBuild output
 /build/
+/build-arm64/
 
 # Local skin assets may have separate redistribution rights
 /skins/*.ssf

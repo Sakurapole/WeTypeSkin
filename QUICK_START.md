@@ -1,22 +1,35 @@
 # Quick Start
 
+## Choose a Windows package
+
+Match the manager and DLL to the architecture of `wetype_renderer.exe`. Check the **Architecture** column in Task Manager's **Details** view.
+
+- Choose **arm64** for native ARM64 WeType on Windows 11 ARM64.
+- Choose **x64** for x64 WeType, including x64 emulation on Windows 11 ARM64.
+
+Run the matching `-setup.exe` or extract the entire `-portable.zip` to a writable folder. Keep `WeTypeSkinMgr.exe` and `WeTypeSkinHook.dll` together. The installers share one application ID, so exit the manager from the tray before switching architectures.
+
 ## 1. Build
 
 Open PowerShell in the repository directory and run:
 
 ```powershell
 .\build.ps1 -Config Release
+.\build.ps1 -Config Release -Arch ARM64
 ```
 
-Requirements: Windows 10/11 x64, Visual Studio 2022 with C++ desktop tools and Windows SDK, CMake 3.20+, and network access for the first Dear ImGui fetch.
+Use Visual Studio 2022 with CMake 3.21+ or Visual Studio 2026 with CMake 4.2+. Install the C++ desktop tools and Windows SDK. ARM64 builds also need the MSVC ARM64 build tools, including when cross-compiling on x64. The first build downloads Dear ImGui.
 
-To build the Windows installer, install Inno Setup 6 and run:
+The default x64 build uses `build\`. ARM64 uses `build-arm64\`. Substitute this folder in the commands below when running on ARM64.
+
+With Inno Setup 6.3+ (6.x), choose a packaging command for your architecture.
 
 ```powershell
 .\installer\build-installer.ps1
+.\installer\build-installer.ps1 -Arch ARM64
 ```
 
-The setup file is written to `build\installer\WeTypeSkinMgr-0.1.1-setup.exe`. If Inno Setup is installed in a custom location, set `INNO_SETUP_COMPILER` to its `ISCC.exe` path before running the script. The installer defaults to a per-user location and does not include skin files.
+The setup program and portable ZIP are written to `build\installer\` or `build-arm64\installer\`. Pass `-SkipBuild` to reuse a Release build. If Inno Setup is installed in a custom location, set `INNO_SETUP_COMPILER` to its `ISCC.exe` path. The installer defaults to a per-user location. Neither package contains third-party skins.
 
 To clean and rebuild:
 
@@ -69,4 +82,4 @@ Start WeType/the input method and trigger its candidate window. The manager retr
 
 ### The renderer does not load the skin
 
-Confirm that `WeTypeSkinHook.dll` is beside `WeTypeSkinMgr.exe` in `build\bin\`, that the skin validates with `--verify`, and that the WeType renderer is running at the same privilege level as the manager.
+Confirm that the renderer, manager and DLL share the same architecture, that the skin validates with `--verify`, and that the WeType renderer is running at the same privilege level as the manager.

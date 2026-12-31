@@ -4,7 +4,9 @@
 param(
     [string]$Config = "Release",
     [switch]$Clean = $false,
-    [switch]$Rebuild = $false
+    [switch]$Rebuild = $false,
+    [ValidateSet('x64', 'ARM64')]
+    [string]$Arch = 'x64'
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,13 +14,16 @@ $ErrorActionPreference = "Stop"
 # Get script directory
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = $ScriptDir
-$BuildDir = Join-Path $ProjectRoot "build"
+$Platform = if ($Arch -eq 'ARM64') { 'ARM64' } else { 'x64' }
+$BuildFolder = if ($Platform -eq 'ARM64') { 'build-arm64' } else { 'build' }
+$BuildDir = Join-Path $ProjectRoot $BuildFolder
 $BinDir = Join-Path $BuildDir "bin"
 
 Write-Host "WeType Skin Manager Build Script" -ForegroundColor Cyan
 Write-Host "=================================" -ForegroundColor Cyan
 Write-Host "Project: $ProjectRoot"
 Write-Host "Config: $Config"
+Write-Host "Platform: $Platform"
 Write-Host ""
 
 # Check CMake
@@ -34,7 +39,7 @@ Write-Host "✓ CMake found: $($cmake.Source)" -ForegroundColor Green
 if ($Clean -or $Rebuild) {
     Write-Host "[2/4] Cleaning build directory..." -ForegroundColor Yellow
     if (Test-Path $BuildDir) {
-        Remove-Item -Recurse -Force $BuildDir
+        Remove-Item -LiteralPath $BuildDir -Recurse -Force
         Write-Host "✓ Build directory cleaned" -ForegroundColor Green
     }
 }
@@ -45,19 +50,14 @@ if (!(Test-Path $BuildDir)) {
     Write-Host "✓ Build directory created" -ForegroundColor Green
 }
 
-# Configure
+# Let CMake select the installed Visual Studio version (2022 or 2026).
 Write-Host "[3/4] Configuring CMake..." -ForegroundColor Yellow
-Push-Location $BuildDir
-try {
-    & cmake -G "Visual Studio 17 2022" -A x64 ..
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "ERROR: CMake configuration failed" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "✓ CMake configured" -ForegroundColor Green
-} finally {
-    Pop-Location
+& cmake -S $ProjectRoot -B $BuildDir -A $Platform
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "ERROR: CMake configuration failed. Check the Visual Studio C++ tools for $Platform." -ForegroundColor Red
+    exit 1
 }
+Write-Host "✓ CMake configured" -ForegroundColor Green
 
 # Build
 Write-Host "[4/4] Building project..." -ForegroundColor Yellow
@@ -81,11 +81,11 @@ Write-Host ""
 Write-Host "Output directory: $BinDir"
 Write-Host ""
 
-# List built executables and fail if the documented application was not produced.
-$mainExe = Join-Path $BinDir "WeTypeSkinMgr.exe"
-if (!(Test-Path -LiteralPath $mainExe)) {
-    Write-Host "ERROR: WeTypeSkinMgr.exe was not produced in $BinDir" -ForegroundColor Red
-    exit 1
+foreach ($name in 'WeTypeSkinMgr.exe', 'WeTypeSkinHook.dll') {
+    if (!(Test-Path -LiteralPath (Join-Path $BinDir $name) -PathType Leaf)) {
+        Write-Host "ERROR: $name was not produced in $BinDir" -ForegroundColor Red
+        exit 1
+    }
 }
 
 if (Test-Path -LiteralPath $BinDir) {
@@ -96,6 +96,4 @@ if (Test-Path -LiteralPath $BinDir) {
 }
 
 Write-Host ""
-Write-Host "Next steps:" -ForegroundColor Cyan
-Write-Host "1. Run WeTypeSkinMgr.exe to launch the UI"
-Write-Host "2. Or run: .\build\bin\WeTypeSkinMgr.exe"
+Write-Host "Run on Windows $Platform : .\$BuildFolder\bin\WeTypeSkinMgr.exe" -ForegroundColor Cyan
