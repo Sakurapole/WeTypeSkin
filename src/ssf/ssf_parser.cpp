@@ -4,6 +4,7 @@
 #include <wincodec.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <cstring>
 #include <fstream>

@@ -34,7 +34,7 @@ private:
     std::unique_ptr<ImGuiRenderer> imgui_;
 
     // State
-    bool is_minimized_ = false;
+    unsigned pending_frames_ = 2;
     bool should_quit_ = false;
 
     // UI rendering callback
@@ -45,6 +45,8 @@ private:
     void SaveSkinLibrary();
     void UpdatePreviewImage();
     void ApplySelectedSkin();
+    void TryApplySkin();
+    void CheckActivation();
     void DisableSkin();
     void OnSkinComboChanged(int selected_index);
     void BrowseSkinFile();

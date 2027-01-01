@@ -162,14 +162,31 @@ bool ImGuiRenderer::CreateDeviceAndSwapChain() {
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, createDeviceFlags,
         featureLevels, 2, D3D11_SDK_VERSION, &sd, &swap_chain_, &device_, &featureLevel, &context_);
 
-    if (FAILED(hr)) {
+    if (FAILED(hr) || !CreateRenderTarget()) {
+        CleanupDeviceAndSwapChain();
         return false;
     }
 
     return true;
 }
 
+bool ImGuiRenderer::CreateRenderTarget() {
+    ID3D11Texture2D* buffer = nullptr;
+    if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&buffer)))) return false;
+    HRESULT result = device_->CreateRenderTargetView(buffer, nullptr, &render_target_);
+    buffer->Release();
+    return SUCCEEDED(result);
+}
+
+void ImGuiRenderer::ReleaseRenderTarget() {
+    if (!render_target_) return;
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    render_target_->Release();
+    render_target_ = nullptr;
+}
+
 void ImGuiRenderer::CleanupDeviceAndSwapChain() {
+    ReleaseRenderTarget();
     ClearPreviewTexture();
     if (context_) {
         context_->ClearState();
@@ -239,6 +256,7 @@ void* ImGuiRenderer::GetPreviewTexture() const {
 
 void ImGuiRenderer::Render(std::function<void()> ui_callback) {
     if (!initialized_ || !device_ || !context_ || !swap_chain_) return;
+    if (!render_target_ && !CreateRenderTarget()) return;
 
     // Start ImGui frame
     ImGui_ImplDX11_NewFrame();
@@ -255,17 +273,8 @@ void ImGuiRenderer::Render(std::function<void()> ui_callback) {
 
     // Clear render target
     float clearColor[4] = {0.945f, 0.961f, 0.980f, 1.00f};
-    ID3D11RenderTargetView* rtv = nullptr;
-    ID3D11Resource* backBuffer = nullptr;
-
-    if (SUCCEEDED(swap_chain_->GetBuffer(0, __uuidof(ID3D11Resource), (LPVOID*)&backBuffer))) {
-        if (SUCCEEDED(device_->CreateRenderTargetView(backBuffer, nullptr, &rtv))) {
-            context_->OMSetRenderTargets(1, &rtv, nullptr);
-            context_->ClearRenderTargetView(rtv, clearColor);
-            rtv->Release();
-        }
-        backBuffer->Release();
-    }
+    context_->OMSetRenderTargets(1, &render_target_, nullptr);
+    context_->ClearRenderTargetView(render_target_, clearColor);
 
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
@@ -277,14 +286,9 @@ void ImGuiRenderer::OnWindowResize(uint32_t width, uint32_t height) {
 
     if (width == 0 || height == 0) return;
 
-    // Release old render target
-    context_->OMSetRenderTargets(0, nullptr, nullptr);
-
-    // Resize swap chain
+    ReleaseRenderTarget();
     swap_chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
-
-    ImGui_ImplDX11_InvalidateDeviceObjects();
-    ImGui_ImplDX11_CreateDeviceObjects();
+    CreateRenderTarget();
 }
 
 ID3D11DeviceContext* ImGuiRenderer::GetDeviceContext() const {

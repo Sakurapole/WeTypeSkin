@@ -30,7 +30,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     if (argv) LocalFree(argv);
 
-    // GUI mode: modern ImGUI + tray interface
+    // The shared renderer config has one writer across both package architectures.
+    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\WeTypeSkinManagerInstance");
+    if (!instance) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(instance);
+        if (HWND window = FindWindowW(L"WeTypeSkinMgr_ModernUI", nullptr)) {
+            if (!start_hidden) {
+                ShowWindowAsync(window, SW_RESTORE);
+                SetForegroundWindow(window);
+            }
+        }
+        return 0;
+    }
+    // The process owns the instance handle until its final controller teardown.
     wetype_skin::WeTypeSkinApp app;
     if (!app.Initialize(hInstance, start_hidden)) {
         MessageBoxW(nullptr, L"Failed to initialize WeType Skin Manager UI", L"Error", MB_ICONERROR);

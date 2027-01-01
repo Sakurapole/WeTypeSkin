@@ -4,7 +4,7 @@
 #include "common/skin_ipc.h"
 #include "config_manager.h"
 #include "preview_utils.h"
-#include "renderer_arch.h"
+#include "renderer_hook.h"
 #include "skin_library.h"
 #include "ssf/ssf_parser.h"
 #include <imgui.h>
@@ -90,12 +90,16 @@ struct AppState {
     // IPC & Hook state
     HANDLE h_shared_map = nullptr;
     SharedSkinConfig* p_shared_cfg = nullptr;
-    HANDLE h_reload_event = nullptr;
     uint32_t generation = 1;
+    bool autostart = false;
+    std::wstring requested_path;
+    ULONGLONG confirm_deadline = 0;
+    ULONGLONG next_notification = 0;
 
-    HMODULE h_hook_dll = nullptr;
-    HOOKPROC p_hook_proc = nullptr;
-    HHOOK h_installed_hook = nullptr;
+    RendererHook hook;
+    HANDLE host_process = nullptr;
+    HANDLE host_stop = nullptr;
+    HWND renderer_window = nullptr;
     DWORD hooked_thread_id = 0;
     DWORD hooked_pid = 0;
 };
@@ -119,12 +123,12 @@ BOOL CALLBACK EnumRendererWindows(HWND hwnd, LPARAM parameter) {
         return TRUE;
     }
 
-    if (wcscmp(class_name, kWeTypeCandidateClass) == 0 ||
-        wcscmp(class_name, kWeTypeDecorationClass) == 0 ||
-        wcsstr(class_name, L"WeType.NativeCandidate") != nullptr ||
-        wcscmp(class_name, L"wetype.renderer.window") == 0) {
+    const bool fallback = !context->hwnd && wcscmp(class_name, L"wetype.renderer.window") == 0;
+    if (wcsstr(class_name, L"WeType.NativeCandidate") || fallback) {
         DWORD process_id = 0;
         const DWORD thread_id = GetWindowThreadProcessId(hwnd, &process_id);
+        USHORT machine{};
+        if (fallback && !QueryRendererMachine(process_id, machine)) return TRUE;
         if (thread_id != 0) {
             context->hwnd = hwnd;
             context->thread_id = thread_id;
@@ -146,70 +150,97 @@ bool FindRendererThread(RendererWindowContext& context) {
     return context.thread_id != 0;
 }
 
-bool AttachHookToRenderer(std::wstring& status) {
-    if (!g_state.h_hook_dll) {
-        const std::wstring hook_path = g_state.app_dir + L"\\WeTypeSkinHook.dll";
-        g_state.h_hook_dll = LoadLibraryW(hook_path.c_str());
-        if (!g_state.h_hook_dll) {
-            status = L"无法加载 WeTypeSkinHook.dll（错误码：" +
-                     std::to_wstring(GetLastError()) + L"）";
-            return false;
-        }
-        g_state.p_hook_proc = reinterpret_cast<HOOKPROC>(
-            GetProcAddress(g_state.h_hook_dll, "WeTypeSkinCallWndProc"));
-        if (!g_state.p_hook_proc) {
-            status = L"WeTypeSkinHook.dll 缺少导出函数 WeTypeSkinCallWndProc";
-            return false;
-        }
-    }
-
-    RendererWindowContext renderer{};
-    if (!FindRendererThread(renderer)) {
-        status = L"已保存皮肤，等待微信输入法渲染进程启动";
-        return false;
-    }
-
-    if (g_state.h_installed_hook && g_state.hooked_thread_id == renderer.thread_id &&
-        g_state.hooked_pid == renderer.process_id) {
-        status = L"皮肤已应用并挂载到渲染进程";
-        return true;
-    }
-    if (g_state.h_installed_hook) {
-        UnhookWindowsHookEx(g_state.h_installed_hook);
-        g_state.h_installed_hook = nullptr;
-    }
-
-    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, renderer.process_id)) {
-        const USHORT machine = ProcessMachine(process);
-        CloseHandle(process);
-        if (const auto* error = RendererArchitectureError(machine)) {
-            status = error;
-            return false;
-        }
-    }
-
-    g_state.h_installed_hook = SetWindowsHookExW(
-        WH_CALLWNDPROC, g_state.p_hook_proc, g_state.h_hook_dll, renderer.thread_id);
-    if (!g_state.h_installed_hook) {
-        status = L"挂载皮肤失败（错误码：" + std::to_wstring(GetLastError()) + L"）";
-        return false;
-    }
-
-    g_state.hooked_thread_id = renderer.thread_id;
-    g_state.hooked_pid = renderer.process_id;
-    DWORD_PTR ignored = 0;
-    SendMessageTimeoutW(renderer.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 200, &ignored);
-    status = L"皮肤已成功挂载到微信输入法渲染进程";
-    return true;
+bool IsAttached() {
+    DWORD pid = 0;
+    return (g_state.hook.Installed() || g_state.host_process) &&
+           GetWindowThreadProcessId(g_state.renderer_window, &pid) == g_state.hooked_thread_id &&
+           pid == g_state.hooked_pid;
 }
 
 void DetachHookFromRenderer() {
-    if (g_state.h_installed_hook) {
-        UnhookWindowsHookEx(g_state.h_installed_hook);
-        g_state.h_installed_hook = nullptr;
+    g_state.confirm_deadline = 0;
+    if (!g_state.renderer_window) return;
+    PublishSkinConfig(*g_state.p_shared_cfg, 0, {}, ++g_state.generation);
+    // Let the owner thread restore the renderer before removing its message hook.
+    if (IsAttached()) {
+        DWORD_PTR ignored = 0;
+        SendMessageTimeoutW(g_state.renderer_window, WM_NULL, 0, 0,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &ignored);
     }
+    if (g_state.host_process) {
+        SetEvent(g_state.host_stop);
+        WaitForSingleObject(g_state.host_process, 500);
+        CloseHandle(g_state.host_process);
+        CloseHandle(g_state.host_stop);
+        g_state.host_process = nullptr;
+        g_state.host_stop = nullptr;
+    }
+    g_state.hook.Reset();
+    g_state.renderer_window = nullptr;
     g_state.hooked_thread_id = 0;
     g_state.hooked_pid = 0;
+}
+
+DWORD StartX64Host() {
+    const auto exe = g_state.app_dir + L"\\x64\\WeTypeSkinHost.exe";
+    const auto eventName = HostStopEventName(GetCurrentProcessId());
+    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
+    if (!stop) return GetLastError();
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(stop);
+        return ERROR_BUSY;
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr,
+                        g_state.app_dir.c_str(), &startup, &process)) {
+        const DWORD error = GetLastError();
+        CloseHandle(stop);
+        return error;
+    }
+    CloseHandle(process.hThread);
+    g_state.host_process = process.hProcess;
+    g_state.host_stop = stop;
+    return ERROR_SUCCESS;
+}
+
+void PublishRequestedSkin() {
+    PublishSkinConfig(*g_state.p_shared_cfg, g_state.hooked_thread_id,
+                      g_state.requested_path, ++g_state.generation, g_state.renderer_window);
+}
+
+bool AttachHookToRenderer(const RendererWindowContext& renderer, std::wstring& status) {
+    USHORT machine{};
+    if (!QueryRendererMachine(renderer.process_id, machine)) {
+        status = L"无法检查微信输入法渲染进程";
+        return false;
+    }
+    if (const auto* error = RendererArchitectureError(machine)) {
+        status = error;
+        return false;
+    }
+    const bool useHost = RequiresX64Host(machine);
+    if (!useHost) {
+        const DWORD error = g_state.hook.Install(renderer.thread_id);
+        if (error != ERROR_SUCCESS) {
+            status = L"加载或挂载 WeTypeSkinHook.dll 失败（错误码：" + std::to_wstring(error) + L"）";
+            return false;
+        }
+    }
+    g_state.hooked_thread_id = renderer.thread_id;
+    g_state.hooked_pid = renderer.process_id;
+    g_state.renderer_window = renderer.hwnd;
+    PublishRequestedSkin();
+    if (useHost) {
+        const DWORD error = StartX64Host();
+        if (error != ERROR_SUCCESS) {
+            status = L"无法启动 x64 兼容组件，请检查安装目录中的 x64 文件夹（错误码：" +
+                     std::to_wstring(error) + L"）";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -219,6 +250,8 @@ WeTypeSkinApp::WeTypeSkinApp() = default;
 WeTypeSkinApp::~WeTypeSkinApp() {
     KillTimer(hwnd_main_, kHookWatchdogTimerId);
     DetachHookFromRenderer();
+    if (g_state.p_shared_cfg) UnmapViewOfFile(g_state.p_shared_cfg);
+    if (g_state.h_shared_map) CloseHandle(g_state.h_shared_map);
     if (tray_) {
         tray_.reset();
     }
@@ -252,17 +285,7 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance, bool start_hidden) {
 
     if (!g_state.p_shared_cfg) return false;
 
-    if (g_state.p_shared_cfg->magic != kSharedSkinMagic) {
-        std::memset(g_state.p_shared_cfg, 0, sizeof(SharedSkinConfig));
-        g_state.p_shared_cfg->magic = kSharedSkinMagic;
-        g_state.p_shared_cfg->version = 1;
-        g_state.p_shared_cfg->generation = 1;
-        g_state.p_shared_cfg->enabled = 0;
-    } else {
-        g_state.generation = g_state.p_shared_cfg->generation;
-    }
-
-    g_state.h_reload_event = CreateEventW(nullptr, FALSE, FALSE, kReloadEventName);
+    PublishSkinConfig(*g_state.p_shared_cfg, 0, {}, g_state.generation);
 
     // Create main window
     WNDCLASSEXW wc{};
@@ -297,7 +320,8 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance, bool start_hidden) {
     }
     // Migrate existing users from the old registry value (bare EXE path) to
     // the quiet startup command line without changing whether autostart is on.
-    if (TrayManager::IsAutoStartEnabled()) {
+    g_state.autostart = TrayManager::IsAutoStartEnabled();
+    if (g_state.autostart) {
         TrayManager::SetAutoStartEnabled(true);
     }
 
@@ -306,12 +330,17 @@ bool WeTypeSkinApp::Initialize(HINSTANCE hInstance, bool start_hidden) {
     std::wstring ssf_path;
     if (LoadDiskConfig(g_state.app_dir, enabled, ssf_path, g_state.generation)) {
         g_state.current_ssf_path = ssf_path;
-        g_state.p_shared_cfg->enabled = enabled ? 1 : 0;
-        wcsncpy_s(g_state.p_shared_cfg->ssf_path, ssf_path.c_str(), _TRUNCATE);
     }
 
     ScanSkinsAndUpdateUI();
-    SetTimer(hwnd_main_, kHookWatchdogTimerId, 600, nullptr);
+    if (enabled) {
+        if (g_state.has_preview_skin && _wcsicmp(ssf_path.c_str(), g_state.current_ssf_path.c_str()) == 0) {
+            ApplySelectedSkin();
+        } else {
+            DisableSkin();
+            SetStatus(L"上次使用的皮肤无法加载，请重新选择");
+        }
+    }
 
     ShowWindow(hwnd_main_, start_hidden ? SW_HIDE : SW_SHOW);
     UpdateWindow(hwnd_main_);
@@ -330,13 +359,11 @@ int WeTypeSkinApp::RunMessageLoop() {
                 should_quit_ = true;
                 break;
             }
+        } else if (pending_frames_ && IsWindowVisible(hwnd_main_) && !IsIconic(hwnd_main_)) {
+            --pending_frames_;
+            imgui_->Render([this]() { RenderMainUI(); });
         } else {
-            // Render ImGUI UI when no messages pending
-            if (imgui_ && hwnd_main_ && IsWindowVisible(hwnd_main_)) {
-                imgui_->Render([this]() { RenderMainUI(); });
-            } else {
-                Sleep(16); // ~60 FPS when minimized
-            }
+            WaitMessage();
         }
     }
     return 0;
@@ -363,7 +390,8 @@ void WeTypeSkinApp::OnTrayMessage(UINT uMsg) {
         AppendMenuW(hMenu, MF_STRING, 1, L"Show");
         AppendMenuW(hMenu, MF_STRING, 2, L"Settings");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hMenu, MF_STRING, 3, TrayManager::IsAutoStartEnabled() ? L"Disable Autostart" : L"Enable Autostart");
+        g_state.autostart = TrayManager::IsAutoStartEnabled();
+        AppendMenuW(hMenu, MF_STRING, 3, g_state.autostart ? L"Disable Autostart" : L"Enable Autostart");
         AppendMenuW(hMenu, MF_STRING, 4, L"Disable Skin");
         AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(hMenu, MF_STRING, 5, L"Exit");
@@ -385,7 +413,8 @@ void WeTypeSkinApp::OnTrayMessage(UINT uMsg) {
             // Show settings dialog (future)
             break;
         case 3:
-            TrayManager::SetAutoStartEnabled(!TrayManager::IsAutoStartEnabled());
+            if (TrayManager::SetAutoStartEnabled(!g_state.autostart)) g_state.autostart = !g_state.autostart;
+            pending_frames_ = 2;
             break;
         case 4:
             DisableSkin();
@@ -401,6 +430,14 @@ void WeTypeSkinApp::OnTrayMessage(UINT uMsg) {
 }
 
 LRESULT WeTypeSkinApp::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_SETFOCUS) g_state.autostart = TrayManager::IsAutoStartEnabled();
+    // ImGui can split press/release events and popup layout across frames.
+    if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+        (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == WM_MOUSELEAVE ||
+        msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_SHOWWINDOW ||
+        msg == WM_SIZE || msg == WM_PAINT || msg == WM_DPICHANGED) {
+        pending_frames_ = 3;
+    }
     // Forward input messages to ImGui before handling application-specific messages.
     // Without this call the UI is rendered but all widgets are non-interactive.
     if (imgui_ && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam)) {
@@ -409,13 +446,17 @@ LRESULT WeTypeSkinApp::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
     switch (msg) {
     case WM_TIMER:
-        if (wParam == kHookWatchdogTimerId && g_state.p_shared_cfg &&
-            g_state.p_shared_cfg->enabled != 0) {
-            std::wstring status;
-            const bool attached = AttachHookToRenderer(status);
-            if (!status.empty() && status != g_state.status_message) {
-                SetStatus(status);
-                if (tray_) tray_->UpdateTrayIcon(attached ? L"Skin active" : L"Skin pending");
+        if (wParam == kHookWatchdogTimerId && !g_state.requested_path.empty()) {
+            if (!IsAttached()) {
+                TryApplySkin();
+            } else if (g_state.host_process && WaitForSingleObject(g_state.host_process, 0) != WAIT_TIMEOUT) {
+                DWORD error = 0;
+                GetExitCodeProcess(g_state.host_process, &error);
+                DisableSkin();
+                SetStatus(L"x64 兼容组件已退出，请检查 x64 文件夹后重试（错误码：" +
+                          std::to_wstring(error) + L"）");
+            } else if (g_state.confirm_deadline) {
+                CheckActivation();
             }
         }
         return 0;
@@ -433,7 +474,6 @@ LRESULT WeTypeSkinApp::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if ((wParam & 0xFFF0) == SC_MINIMIZE) {
             if (tray_) {
                 tray_->HideToTray();
-                is_minimized_ = true;
                 return 0; // Don't minimize to taskbar
             }
         }
@@ -449,7 +489,6 @@ LRESULT WeTypeSkinApp::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         // Hide to tray instead of closing
         if (tray_) {
             tray_->HideToTray();
-            is_minimized_ = true;
             return 0;
         }
         break;
@@ -597,9 +636,10 @@ void WeTypeSkinApp::RenderMainUI() {
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::TextUnformatted("操作");
     ImGui::SameLine(ImGui::GetContentRegionAvail().x - 156.0f);
-    bool autostart = TrayManager::IsAutoStartEnabled();
+    bool autostart = g_state.autostart;
     if (ImGui::Checkbox("启用开机自启", &autostart)) {
         const bool saved = TrayManager::SetAutoStartEnabled(autostart);
+        if (saved) g_state.autostart = autostart;
         SetStatus(saved ? (autostart ? L"已启用开机自启" : L"已禁用开机自启")
                         : L"保存开机自启设置失败");
     }
@@ -659,6 +699,11 @@ void WeTypeSkinApp::ScanSkinsAndUpdateUI() {
         }
     }
 
+    // Older installations can have only active_skin.ini and no library yet.
+    if (!g_state.current_ssf_path.empty() &&
+        GetFileAttributesW(g_state.current_ssf_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        AddUniqueSkinPath(g_state.skin_files, g_state.current_ssf_path);
+    }
     if (!g_state.skin_files.empty()) {
         g_state.selected_skin_index = 0;
         if (!g_state.current_ssf_path.empty()) {
@@ -670,14 +715,7 @@ void WeTypeSkinApp::ScanSkinsAndUpdateUI() {
                 }
             }
         }
-        std::wstring err;
-        LoadSsfSkin(g_state.skin_files[g_state.selected_skin_index], g_state.preview_skin, &err);
-        g_state.has_preview_skin = err.empty();
-        g_state.current_ssf_path = g_state.skin_files[g_state.selected_skin_index];
-        if (!g_state.has_preview_skin) {
-            SetStatus(L"加载皮肤失败：" + err);
-        }
-        UpdatePreviewImage();
+        OnSkinComboChanged(g_state.selected_skin_index);
     } else {
         g_state.selected_skin_index = -1;
         g_state.has_preview_skin = false;
@@ -799,7 +837,9 @@ void WeTypeSkinApp::UpdatePreviewImage() {
 }
 
 void WeTypeSkinApp::SetStatus(const std::wstring& message) {
+    if (g_state.status_message == message) return;
     g_state.status_message = message;
+    pending_frames_ = 2;
 }
 
 void WeTypeSkinApp::ApplySelectedSkin() {
@@ -812,21 +852,68 @@ void WeTypeSkinApp::ApplySelectedSkin() {
         return;
     }
 
-    ++g_state.generation;
-    SaveDiskConfig(g_state.app_dir, true, g_state.current_ssf_path, g_state.generation);
-    g_state.p_shared_cfg->enabled = 1;
-    wcsncpy_s(g_state.p_shared_cfg->ssf_path, g_state.current_ssf_path.c_str(), _TRUNCATE);
-    MemoryBarrier();
-    g_state.p_shared_cfg->generation = g_state.generation;
-    if (g_state.h_reload_event) SetEvent(g_state.h_reload_event);
-    std::wstring hook_status;
-    const bool attached = AttachHookToRenderer(hook_status);
-    SetStatus(attached ? L"已应用皮肤：" + g_state.preview_skin.skinName + L"。" + hook_status
-                       : hook_status);
+    g_state.requested_path = g_state.current_ssf_path;
+    TryApplySkin();
+}
 
-    if (tray_) {
-        tray_->UpdateTrayIcon(attached ? L"Skin active" : L"Skin pending");
+void WeTypeSkinApp::TryApplySkin() {
+    if (IsAttached()) {
+        PublishRequestedSkin();
+        SendNotifyMessageW(g_state.renderer_window, WM_NULL, 0, 0);
+    } else {
+        DetachHookFromRenderer();
+        RendererWindowContext renderer{};
+        if (!FindRendererThread(renderer)) {
+            SetStatus(L"等待微信输入法候选窗出现并检查架构");
+            SetTimer(hwnd_main_, kHookWatchdogTimerId, 600, nullptr);
+            return;
+        }
+        std::wstring status;
+        if (!AttachHookToRenderer(renderer, status)) {
+            DisableSkin();
+            SetStatus(status);
+            return;
+        }
+        // The companion sends its own notification once it has installed the hook.
+        if (!g_state.host_process) SendNotifyMessageW(g_state.renderer_window, WM_NULL, 0, 0);
     }
+
+    // Initial image decoding can take longer than one frame. Keep the manager
+    // responsive, and only persist a generation the renderer actually loaded.
+    const auto now = GetTickCount64();
+    g_state.confirm_deadline = now + 5000;
+    g_state.next_notification = now + 1000;
+    SetTimer(hwnd_main_, kHookWatchdogTimerId, 100, nullptr);
+    SetStatus(L"正在加载皮肤");
+}
+
+void WeTypeSkinApp::CheckActivation() {
+    if (g_state.p_shared_cfg->failed_sequence == g_state.p_shared_cfg->sequence) {
+        DisableSkin();
+        SetStatus(L"微信输入法渲染进程加载皮肤失败，请检查皮肤文件和渲染组件");
+        return;
+    }
+    if (g_state.p_shared_cfg->applied_sequence != g_state.p_shared_cfg->sequence) {
+        const auto now = GetTickCount64();
+        if (now < g_state.confirm_deadline) {
+            // A new request may arrive while a previous skin is still decoding.
+            if (now >= g_state.next_notification) {
+                SendNotifyMessageW(g_state.renderer_window, WM_NULL, 0, 0);
+                g_state.next_notification = now + 1000;
+            }
+            return;
+        }
+        DisableSkin();
+        SetStatus(L"渲染进程未确认皮肤加载，请稍后重试");
+        return;
+    }
+    g_state.confirm_deadline = 0;
+    const bool saved = SaveDiskConfig(g_state.app_dir, true, g_state.requested_path, g_state.generation);
+    SetTimer(hwnd_main_, kHookWatchdogTimerId, 1500, nullptr);
+    const auto active = g_state.host_process ? L"皮肤已应用，正在使用 x64 微信输入法兼容组件"
+                                             : L"皮肤已应用并挂载到微信输入法渲染进程";
+    SetStatus(saved ? active : L"皮肤已应用，但配置保存失败");
+    if (tray_) tray_->UpdateTrayIcon(L"Skin active");
 }
 
 void WeTypeSkinApp::DisableSkin() {
@@ -835,15 +922,12 @@ void WeTypeSkinApp::DisableSkin() {
         return;
     }
 
-    g_state.p_shared_cfg->enabled = 0;
+    KillTimer(hwnd_main_, kHookWatchdogTimerId);
+    g_state.requested_path.clear();
     DetachHookFromRenderer();
-    ++g_state.generation;
     // Preserve the selected path so re-enabling does not lose the current skin.
-    SaveDiskConfig(g_state.app_dir, false, g_state.current_ssf_path, g_state.generation);
-    MemoryBarrier();
-    g_state.p_shared_cfg->generation = g_state.generation;
-    if (g_state.h_reload_event) SetEvent(g_state.h_reload_event);
-    SetStatus(L"已禁用皮肤，已恢复原生候选框外观");
+    const bool saved = SaveDiskConfig(g_state.app_dir, false, g_state.current_ssf_path, g_state.generation);
+    SetStatus(saved ? L"已禁用皮肤，已恢复原生候选框外观" : L"皮肤已禁用，但配置保存失败");
 
     if (tray_) {
         tray_->UpdateTrayIcon(L"Skin disabled");

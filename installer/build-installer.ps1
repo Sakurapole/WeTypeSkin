@@ -24,7 +24,7 @@ function Fail([string]$Message) {
     exit 1
 }
 
-function Assert-PayloadArchitecture([string]$Path) {
+function Assert-PayloadArchitecture([string]$Path, [string]$ExpectedArch = $Arch) {
     $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($Path))
     try {
         if ($reader.ReadUInt16() -ne 0x5A4D) { Fail "Missing MZ signature: $Path" }
@@ -32,9 +32,9 @@ function Assert-PayloadArchitecture([string]$Path) {
         $reader.BaseStream.Position = $reader.ReadUInt32()
         if ($reader.ReadUInt32() -ne 0x4550) { Fail "Missing PE signature: $Path" }
         $machine = $reader.ReadUInt16()
-        $expected = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
+        $expected = if ($ExpectedArch -eq 'arm64') { 0xAA64 } else { 0x8664 }
         if ($machine -ne $expected) {
-            Fail ("Expected $Arch payload, found PE machine 0x{0:X4} in $Path" -f $machine)
+            Fail ("Expected $ExpectedArch payload, found PE machine 0x{0:X4} in $Path" -f $machine)
         }
     } finally { $reader.Dispose() }
 }
@@ -53,11 +53,19 @@ $Payload = [ordered]@{
     'skins/.gitkeep'     = Join-Path $ProjectRoot 'skins\.gitkeep'
     'LICENSE-ImGui.txt'  = Join-Path $BuildDir 'imgui\LICENSE.txt'
 }
+if ($Arch -eq 'arm64') {
+    $Payload['x64/WeTypeSkinHost.exe'] = Join-Path $BinDir 'x64\WeTypeSkinHost.exe'
+    $Payload['x64/WeTypeSkinHook.dll'] = Join-Path $BinDir 'x64\WeTypeSkinHook.dll'
+}
 foreach ($File in @($Payload.Values) + @($ImageSource, $LanguageFile, $SetupScript)) {
     if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { Fail "Required payload file is missing: $File" }
 }
 Assert-PayloadArchitecture $Payload['WeTypeSkinMgr.exe']
 Assert-PayloadArchitecture $Payload['WeTypeSkinHook.dll']
+if ($Arch -eq 'arm64') {
+    Assert-PayloadArchitecture $Payload['x64/WeTypeSkinHost.exe'] 'x64'
+    Assert-PayloadArchitecture $Payload['x64/WeTypeSkinHook.dll'] 'x64'
+}
 
 $VersionLine = Select-String -LiteralPath $SetupScript -Pattern '^#define AppVersion "([0-9.]+)"'
 if (-not $VersionLine) { Fail "Missing AppVersion in $SetupScript" }

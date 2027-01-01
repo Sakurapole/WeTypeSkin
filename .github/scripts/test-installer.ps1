@@ -16,8 +16,12 @@ Expand-Archive -Path "$BuildDir/installer/*-portable.zip" -DestinationPath $port
 $app = Join-Path $env:RUNNER_TEMP 'WeType Skin Manager'
 $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
 Invoke-TestProgram $setup[0].FullName "$silent /CURRENTUSER /DIR=`"$app`""
+$binaries = @('WeTypeSkinMgr.exe', 'WeTypeSkinHook.dll')
+if ($env:RUNNER_ARCH -eq 'ARM64') {
+    $binaries += 'x64/WeTypeSkinHost.exe', 'x64/WeTypeSkinHook.dll'
+}
 foreach ($dir in $app, $portable) {
-    foreach ($file in 'WeTypeSkinMgr.exe', 'WeTypeSkinHook.dll') {
+    foreach ($file in $binaries) {
         if ((Get-FileHash "$dir/$file").Hash -ne (Get-FileHash "$BuildDir/bin/$file").Hash) {
             throw "Packaged file differs from tested binary: $dir/$file"
         }
@@ -46,6 +50,6 @@ Invoke-TestProgram "$portable/WeTypeSkinMgr.exe" "--verify `"$skin`""
 if ($LASTEXITCODE -ne 0) { throw 'Offline render test failed.' }
 
 Invoke-TestProgram "$app/unins000.exe" $silent
-if ((Test-Path "$app/WeTypeSkinMgr.exe") -or (Test-Path "$app/WeTypeSkinHook.dll")) {
-    throw 'Uninstallation left program binaries behind.'
+foreach ($file in $binaries) {
+    if (Test-Path -LiteralPath "$app/$file") { throw "Uninstallation left $file behind." }
 }

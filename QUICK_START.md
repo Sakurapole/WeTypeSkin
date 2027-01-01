@@ -2,12 +2,12 @@
 
 ## Choose a Windows package
 
-Match the manager and DLL to the architecture of `wetype_renderer.exe`. Check the **Architecture** column in Task Manager's **Details** view.
+Choose a package for your Windows device.
 
-- Choose **arm64** for native ARM64 WeType on Windows 11 ARM64.
-- Choose **x64** for x64 WeType, including x64 emulation on Windows 11 ARM64.
+- On Windows 11 ARM64, choose **arm64**. Starting in 0.1.3, the native manager automatically uses the bundled `x64\WeTypeSkinHost.exe` and x64 DLL when `wetype_renderer.exe` runs under x64 emulation.
+- On Windows 10/11 x64, choose **x64**. This package also works with x64 WeType on Windows 11 ARM64.
 
-Run the matching `-setup.exe` or extract the entire `-portable.zip` to a writable folder. Keep `WeTypeSkinMgr.exe` and `WeTypeSkinHook.dll` together. The installers share one application ID, so exit the manager from the tray before switching architectures.
+Run the matching `-setup.exe` or extract the entire `-portable.zip` to a writable folder. Keep the DLLs and subfolders together. Before an upgrade, exit the manager from the tray and close the WeType renderer. Disabling the skin restores native drawing and releases the skin resources. The DLL stays mapped until the renderer exits so pending I/O calls can return safely.
 
 ## 1. Build
 
@@ -18,7 +18,7 @@ Open PowerShell in the repository directory and run:
 .\build.ps1 -Config Release -Arch ARM64
 ```
 
-Use Visual Studio 2022 with CMake 3.21+ or Visual Studio 2026 with CMake 4.2+. Install the C++ desktop tools and Windows SDK. ARM64 builds also need the MSVC ARM64 build tools, including when cross-compiling on x64. The first build downloads Dear ImGui.
+Use Visual Studio 2022 with CMake 3.21+ or Visual Studio 2026 with CMake 4.2+. Install the C++ desktop tools, MSVC x64 tools and Windows SDK. ARM64 packages need both ARM64 and x64 MSVC tools. The build script builds the companion in a separate x64 configuration. The first build downloads Dear ImGui.
 
 The default x64 build uses `build\`. ARM64 uses `build-arm64\`. Substitute this folder in the commands below when running on ARM64.
 
@@ -82,4 +82,4 @@ Start WeType/the input method and trigger its candidate window. The manager retr
 
 ### The renderer does not load the skin
 
-Confirm that the renderer, manager and DLL share the same architecture, that the skin validates with `--verify`, and that the WeType renderer is running at the same privilege level as the manager.
+Confirm that the package is complete, the skin validates with `--verify` and the renderer runs at the same privilege level as the manager. For x64 WeType with the ARM64 manager, check that the `x64` folder contains both `WeTypeSkinHost.exe` and `WeTypeSkinHook.dll`.

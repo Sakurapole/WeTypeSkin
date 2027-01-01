@@ -19,14 +19,16 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/Sakurapole/WeTypeSkin/releases) 下载与**微信输入法渲染进程**架构一致的版本。可在任务管理器的“详细信息”页启用“体系结构”列，查看 `wetype_renderer.exe`。
+从 [GitHub Releases](https://github.com/Sakurapole/WeTypeSkin/releases) 下载对应的 Windows 版本。自 0.1.3 起，ARM64 包可自动适配两种微信输入法渲染进程。
 
 | 使用环境 | 下载文件名中的架构 |
 | --- | --- |
-| Windows 11 ARM64，运行原生 ARM64 微信输入法 | `arm64` |
-| Windows 10/11 x64，或 Windows 11 ARM64 上运行 x64 版微信输入法 | `x64` |
+| Windows 11 ARM64，微信输入法渲染进程为 ARM64 或 x64 | `arm64` |
+| Windows 10/11 x64，微信输入法渲染进程为 x64 | `x64` |
 
-选择 `-setup.exe` 安装，或完整解压 `-portable.zip` 后运行 `WeTypeSkinMgr.exe`。请将同一包内的管理器和 `WeTypeSkinHook.dll` 放在一起。切换版本前请先从托盘退出管理器。两个架构共用安装目录，默认按当前用户安装到
+ARM64 管理器原生运行。应用皮肤时，管理器检查 `wetype_renderer.exe` 的架构。对于 x64 渲染进程，管理器启动包内 `x64\WeTypeSkinHost.exe` 加载配套的 x64 DLL。禁用皮肤或退出管理器时，兼容进程随之退出。独立的 x64 包也可在 Windows 11 ARM64 上配合 x64 渲染进程使用。
+
+选择 `-setup.exe` 安装，或完整解压 `-portable.zip` 后运行 `WeTypeSkinMgr.exe`。请保留同一包内的 DLL 和子目录。升级前请从托盘退出管理器，并退出微信输入法的渲染进程。禁用时会恢复原生绘制并释放皮肤资源，DLL 会保留到渲染进程退出，以便仍在等待 I/O 的线程安全返回。两个架构共用安装目录，默认按当前用户安装到
 
 ```text
 %LocalAppData%\Programs\WeType Skin Manager
@@ -39,7 +41,7 @@
 ### 环境要求
 
 - Windows x64 或 ARM64 开发机
-- Visual Studio 2022 或 2026，安装“使用 C++ 的桌面开发”和 Windows SDK。构建 ARM64 版时还需安装 MSVC C++ ARM64 构建工具，支持从 x64 交叉编译
+- Visual Studio 2022 或 2026，安装“使用 C++ 的桌面开发”、Windows SDK 和 MSVC x64 构建工具。构建 ARM64 版时还需安装 MSVC ARM64 构建工具，构建脚本会一并生成 x64 兼容组件
 - 支持所用 Visual Studio 版本的 CMake（VS 2022 需要 3.21+，VS 2026 需要 4.2+）
 - 首次配置时需要联网获取 Dear ImGui
 

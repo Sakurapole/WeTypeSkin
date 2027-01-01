@@ -1,5 +1,5 @@
 #define AppName "WeType Skin Manager"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppPublisher "Sakurapole"
 #define AppExe "WeTypeSkinMgr.exe"
 
@@ -60,6 +60,10 @@ Name: "launchafterinstall"; Description: "安装完成后启动 {#AppName}"; Gro
 [Files]
 Source: "{#BuildRoot}\bin\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildRoot}\bin\WeTypeSkinHook.dll"; DestDir: "{app}"; Flags: ignoreversion
+#if TargetArch == "arm64"
+Source: "{#BuildRoot}\bin\x64\WeTypeSkinHost.exe"; DestDir: "{app}\x64"; Flags: ignoreversion
+Source: "{#BuildRoot}\bin\x64\WeTypeSkinHook.dll"; DestDir: "{app}\x64"; Flags: ignoreversion
+#endif
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\QUICK_START.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildRoot}\imgui\LICENSE.txt"; DestDir: "{app}"; DestName: "LICENSE-ImGui.txt"; Flags: ignoreversion

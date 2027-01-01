@@ -3,14 +3,8 @@
 
 namespace wetype_skin {
 
-// Initialize IAT + Direct2D COM VTable hooks inside wetype_renderer.exe UI thread
-void EnsureRendererHooksInstalled(HMODULE hSelfModule);
-
-// Unhook everything and destroy backdrop window cleanly on detach
-void UninstallRendererHooks();
-
-// Poll shared config / reload event on UI thread
-void CheckAndReloadSkinConfig();
+// The manager sends WM_NULL to apply or retire a generation on the UI thread.
+void SyncRendererConfig(HMODULE hSelfModule);
 
 // Notify window visibility changes observed in WH_CALLWNDPROC
 void OnCandidateWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

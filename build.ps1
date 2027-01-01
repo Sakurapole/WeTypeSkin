@@ -75,6 +75,20 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+# WeType can use an x64 renderer even when the system and TIP are ARM64.
+# Keep the compatibility build separate from the standalone x64 package.
+if ($Platform -eq 'ARM64') {
+    $CompatBuild = Join-Path $BuildDir 'compat-x64'
+    & cmake -S $ProjectRoot -B $CompatBuild -A x64 -DWETYPE_X64_HOST_ONLY=ON
+    if ($LASTEXITCODE -ne 0) { throw 'The ARM64 package also requires the MSVC x64 build tools.' }
+    & cmake --build $CompatBuild --config $Config --parallel 4
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build the x64 renderer components.' }
+    $CompatBin = New-Item -ItemType Directory -Force -Path (Join-Path $BinDir 'x64')
+    foreach ($file in 'WeTypeSkinHost.exe', 'WeTypeSkinHook.dll') {
+        Copy-Item -LiteralPath (Join-Path $CompatBuild "bin\$file") -Destination $CompatBin.FullName -Force
+    }
+}
+
 Write-Host ""
 Write-Host "✓ Build completed successfully!" -ForegroundColor Green
 Write-Host ""

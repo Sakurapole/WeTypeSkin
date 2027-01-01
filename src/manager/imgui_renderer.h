@@ -10,6 +10,7 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct IDXGISwapChain;
 struct ID3D11ShaderResourceView;
+struct ID3D11RenderTargetView;
 
 namespace wetype_skin {
 
@@ -50,10 +51,13 @@ private:
     ID3D11Device* device_ = nullptr;
     ID3D11DeviceContext* context_ = nullptr;
     IDXGISwapChain* swap_chain_ = nullptr;
+    ID3D11RenderTargetView* render_target_ = nullptr;
     ID3D11ShaderResourceView* preview_texture_ = nullptr;
     bool initialized_ = false;
 
     bool CreateDeviceAndSwapChain();
+    bool CreateRenderTarget();
+    void ReleaseRenderTarget();
     void CleanupDeviceAndSwapChain();
 };
 

@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace wetype_skin {
 
@@ -82,7 +82,7 @@ inline std::wstring ParseSyllableMsg(const uint8_t* buf, size_t len) {
 // CandidateWord: field 1 = value, field 5 = repeated CandidateWordSyllable
 inline void ParseFirstCandidateWord(const uint8_t* buf, size_t len, std::wstring& outJoinedSyllables) {
     size_t pos = 0;
-    std::vector<std::wstring> syls;
+    std::wstring joined;
     while (pos < len) {
         uint64_t tag = 0;
         if (!ReadVarint(buf, len, pos, tag) || tag == 0) break;
@@ -92,19 +92,16 @@ inline void ParseFirstCandidateWord(const uint8_t* buf, size_t len, std::wstring
             uint64_t mlen = 0;
             if (!ReadVarint(buf, len, pos, mlen) || mlen > len - pos) break;
             std::wstring s = ParseSyllableMsg(buf + pos, static_cast<size_t>(mlen));
-            if (!s.empty()) syls.push_back(std::move(s));
+            if (!s.empty()) {
+                if (!joined.empty()) joined += L'\'';
+                joined += s;
+            }
             pos += static_cast<size_t>(mlen);
         } else {
             if (!SkipField(buf, len, pos, wt)) break;
         }
     }
-    if (!syls.empty()) {
-        outJoinedSyllables.clear();
-        for (size_t i = 0; i < syls.size(); ++i) {
-            if (i > 0) outJoinedSyllables += L'\'';
-            outJoinedSyllables += syls[i];
-        }
-    }
+    if (!joined.empty()) outJoinedSyllables = std::move(joined);
 }
 
 // CandidateList: field 1 = repeated CandidateWord, field 2 = uint32 focused_index

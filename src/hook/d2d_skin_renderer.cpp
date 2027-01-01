@@ -1,10 +1,13 @@
 #include "hook/d2d_skin_renderer.h"
+#include "hook/skin_background.h"
 #include "hook/wetype_proto_parser.h"
 #include "common/skin_ipc.h"
 #include "ssf/ssf_parser.h"
 #include <d2d1.h>
 #include <dwrite.h>
+#include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -16,20 +19,28 @@ namespace wetype_skin {
 namespace {
 
 HMODULE g_hSelfMod = nullptr;
-bool g_hooksInstalled = false;
-bool g_skinEnabled = false;
+std::atomic<DWORD> g_rendererThread{0};
+std::atomic<bool> g_changingConfig{false};
+bool g_inInternalDraw = false;
+bool g_skinEnabled = false; // only accessed by the renderer UI thread
 uint32_t g_loadedGeneration = 0;
-std::wstring g_loadedSsfPath;
 SsfSkin g_activeSkin;
+SkinBackground g_background;
 
 HANDLE g_hSharedMap = nullptr;
-const SharedSkinConfig* g_pSharedCfg = nullptr;
-HANDLE g_hReloadEvent = nullptr;
+SharedSkinConfig* g_pSharedCfg = nullptr;
+LONG g_loadedSequence = 0;
+HANDLE g_managerProcess = nullptr;
 
 HWND g_hwndCandidate = nullptr;
 HWND g_hwndDecoration = nullptr;
 HWND g_hwndBackdrop = nullptr;
-UINT_PTR g_backdropTimerId = 0;
+constexpr UINT_PTR kCaretTimer = 1;
+constexpr UINT_PTR kOwnerTimer = 2;
+
+bool OnRendererThread() {
+    return g_rendererThread.load(std::memory_order_acquire) == GetCurrentThreadId();
+}
 
 // Live IPC state extracted from wetype_renderer.exe Named Pipe traffic
 std::mutex g_ipcMutex;
@@ -39,9 +50,15 @@ uint32_t g_ipcFocusedIndex = 0;
 struct PendingPipeRead {
     HANDLE hFile = nullptr;
     const uint8_t* buffer = nullptr;
+    DWORD capacity = 0;
+    uint64_t epoch = 0;
+    uint64_t id = 0;
 };
+// Odd epochs accept reads. A completion can outlive disable and even re-enable.
+std::atomic<uint64_t> g_pipeEpoch{0};
 std::mutex g_pipeReadMutex;
 std::unordered_map<LPOVERLAPPED, PendingPipeRead> g_pendingPipeReads;
+uint64_t g_nextReadId = 0;
 
 // Reusable DIB surface for custom layered drawing
 struct DibSurface {
@@ -71,10 +88,7 @@ struct DibSurface {
 
     bool Ensure(uint32_t w, uint32_t h) {
         if (w == 0 || h == 0) return false;
-        if (hdc && hbmp && width == w && height == h) {
-            std::memset(bits, 0, static_cast<size_t>(w) * h * 4);
-            return true;
-        }
+        if (hdc && hbmp && width == w && height == h) return true;
         Release();
         HDC screenDc = GetDC(nullptr);
         hdc = CreateCompatibleDC(screenDc);
@@ -99,18 +113,18 @@ struct DibSurface {
         bits = static_cast<uint8_t*>(pvBits);
         width = w;
         height = h;
-        std::memset(bits, 0, static_cast<size_t>(w) * h * 4);
         return true;
     }
 };
 
 DibSurface g_candDib;
 DibSurface g_backdropDib;
-ID2D1Factory* g_hostD2DFactory = nullptr;
-ID2D1DCRenderTarget* g_ourDCRT = nullptr;
+Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> g_backgroundTarget;
+Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> g_ourDCRT;
 IDWriteFactory* g_dwriteFactory = nullptr;
 bool g_fontValidated = false;
 bool g_customFontExists = false;
+Microsoft::WRL::ComPtr<IDWriteTextFormat> g_pinyinFormat;
 
 // Captured draw commands per ID2D1RenderTarget
 struct CapturedTextItem {
@@ -152,6 +166,8 @@ struct CapturedFrame {
     std::vector<CapturedTextItem> texts;
     std::vector<CapturedGeometryItem> geoms;
     std::vector<CapturedRoundedRectItem> rrects;
+    std::vector<size_t> candidateIndices;
+    std::vector<int> clusters;
 
     void Clear() {
         for (auto& t : texts) {
@@ -163,15 +179,15 @@ struct CapturedFrame {
         texts.clear();
         geoms.clear();
         rrects.clear();
+        candidateIndices.clear();
+        clusters.clear();
     }
     ~CapturedFrame() { Clear(); }
 };
 
-std::mutex g_captureMutex;
 std::unordered_map<ID2D1RenderTarget*, std::unique_ptr<CapturedFrame>> g_rtFrames;
 std::unordered_map<HDC, ID2D1RenderTarget*> g_hdcToRt;
 ID2D1RenderTarget* g_lastTextRt = nullptr;
-thread_local bool g_inInternalDraw = false;
 
 bool IsWeTypeHighlightGreen(const D2D1_COLOR_F& c) {
     return (c.g > 0.42f) && (c.g - c.r > 0.18f) && (c.g >= c.b);
@@ -217,25 +233,16 @@ void EnsureDWriteAndValidateFont() {
     }
 }
 
-bool EnsureOurRenderTarget(ID2D1Factory* hostFactory) {
-    if (g_ourDCRT && g_hostD2DFactory == hostFactory) return true;
-    if (g_ourDCRT) {
-        g_ourDCRT->Release();
-        g_ourDCRT = nullptr;
-    }
-    if (g_hostD2DFactory) {
-        g_hostD2DFactory->Release();
-        g_hostD2DFactory = nullptr;
-    }
-    if (!hostFactory) return false;
-    g_hostD2DFactory = hostFactory;
-    g_hostD2DFactory->AddRef();
-
+void CreateRenderTargets(ID2D1Factory* hostFactory) {
+    // Accelerate scaling on a cache miss. Text goes straight to the CPU-backed
+    // layered-window DIBs to avoid two GPU readbacks on every keystroke.
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_TYPE_HARDWARE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         96.0f, 96.0f);
-    return SUCCEEDED(g_hostD2DFactory->CreateDCRenderTarget(&props, &g_ourDCRT)) && g_ourDCRT != nullptr;
+    hostFactory->CreateDCRenderTarget(&props, g_backgroundTarget.ReleaseAndGetAddressOf());
+    props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+    hostFactory->CreateDCRenderTarget(&props, g_ourDCRT.ReleaseAndGetAddressOf());
 }
 
 // ============================================================================
@@ -248,23 +255,20 @@ using PFN_ReadFile                  = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWO
 using PFN_GetOverlappedResult       = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
 using PFN_GetQueuedCompletionStatus = BOOL(WINAPI*)(HANDLE, LPDWORD, PULONG_PTR, LPOVERLAPPED*, DWORD);
 
-PFN_UpdateLayeredWindow       Orig_UpdateLayeredWindow       = ::UpdateLayeredWindow;
-PFN_ShowWindow                Orig_ShowWindow                = ::ShowWindow;
-PFN_SetWindowPos              Orig_SetWindowPos              = ::SetWindowPos;
-PFN_ReadFile                  Orig_ReadFile                  = ::ReadFile;
-PFN_GetOverlappedResult       Orig_GetOverlappedResult       = ::GetOverlappedResult;
-PFN_GetQueuedCompletionStatus Orig_GetQueuedCompletionStatus = ::GetQueuedCompletionStatus;
+PFN_UpdateLayeredWindow       Orig_UpdateLayeredWindow       = nullptr;
+PFN_ShowWindow                Orig_ShowWindow                = nullptr;
+PFN_SetWindowPos              Orig_SetWindowPos              = nullptr;
+PFN_ReadFile                  Orig_ReadFile                  = nullptr;
+PFN_GetOverlappedResult       Orig_GetOverlappedResult       = nullptr;
+PFN_GetQueuedCompletionStatus Orig_GetQueuedCompletionStatus = nullptr;
 
 using PFN_RT_BeginDraw       = void(STDMETHODCALLTYPE*)(ID2D1RenderTarget*);
-using PFN_RT_EndDraw         = HRESULT(STDMETHODCALLTYPE*)(ID2D1RenderTarget*, D2D1_TAG*, D2D1_TAG*);
 using PFN_RT_DrawTextLayout  = void(STDMETHODCALLTYPE*)(ID2D1RenderTarget*, D2D1_POINT_2F, IDWriteTextLayout*, ID2D1Brush*, D2D1_DRAW_TEXT_OPTIONS);
 using PFN_RT_FillGeometry    = void(STDMETHODCALLTYPE*)(ID2D1RenderTarget*, ID2D1Geometry*, ID2D1Brush*, ID2D1Brush*);
 using PFN_RT_FillRoundedRect = void(STDMETHODCALLTYPE*)(ID2D1RenderTarget*, const D2D1_ROUNDED_RECT*, ID2D1Brush*);
 using PFN_DCRT_BindDC        = HRESULT(STDMETHODCALLTYPE*)(ID2D1DCRenderTarget*, const HDC, const RECT*);
 
-void** g_dcrtVtable = nullptr;
 PFN_RT_BeginDraw       Orig_RT_BeginDraw       = nullptr;
-PFN_RT_EndDraw         Orig_RT_EndDraw         = nullptr;
 PFN_RT_DrawTextLayout  Orig_RT_DrawTextLayout  = nullptr;
 PFN_RT_FillGeometry    Orig_RT_FillGeometry    = nullptr;
 PFN_RT_FillRoundedRect Orig_RT_FillRoundedRect = nullptr;
@@ -273,11 +277,13 @@ PFN_DCRT_BindDC        Orig_DCRT_BindDC        = nullptr;
 // ============================================================================
 // Named Pipe IPC Packet Inspection (Extracts Inline Pinyin & Focused Index)
 // ============================================================================
-void ProcessIncomingPipeData(const void* buf, DWORD bytesTransferred) {
-    if (!buf || bytesTransferred < 4 || bytesTransferred > 2 * 1024 * 1024) return;
+void ProcessIncomingPipeData(const PendingPipeRead& read, DWORD bytesTransferred) {
+    if (!read.buffer || bytesTransferred > read.capacity || bytesTransferred < 4 ||
+        bytesTransferred > 2 * 1024 * 1024 || read.epoch != g_pipeEpoch.load()) return;
     ParsedWeTypeIpcState parsed{};
-    if (ParseWeTypeIpcBuffer(static_cast<const uint8_t*>(buf), bytesTransferred, parsed) && parsed.hasUpdate) {
+    if (ParseWeTypeIpcBuffer(read.buffer, bytesTransferred, parsed) && parsed.hasUpdate) {
         std::lock_guard<std::mutex> lk(g_ipcMutex);
+        if (read.epoch != g_pipeEpoch.load()) return;
         if (parsed.hasPinyin) {
             g_ipcPinyinText = std::move(parsed.pinyinText);
         }
@@ -287,46 +293,51 @@ void ProcessIncomingPipeData(const void* buf, DWORD bytesTransferred) {
     }
 }
 
+// A synchronous ReadFile completion may also be reported through the port.
+// Only the first observer can consume the request and inspect its buffer.
+PendingPipeRead TakePendingRead(LPOVERLAPPED key, HANDLE file, uint64_t id = 0) {
+    std::lock_guard<std::mutex> lock(g_pipeReadMutex);
+    auto found = g_pendingPipeReads.find(key);
+    if (found == g_pendingPipeReads.end() || (file && found->second.hFile != file) ||
+        (id && found->second.id != id)) return {};
+    const auto read = found->second;
+    g_pendingPipeReads.erase(found);
+    return read;
+}
+
 BOOL WINAPI Hook_ReadFile(
     HANDLE hFile, LPVOID lpBuffer, DWORD nNumberOfBytesToRead,
     LPDWORD lpNumberOfBytesRead, LPOVERLAPPED lpOverlapped)
 {
-    bool isPipe = false;
-    if (g_skinEnabled && hFile && hFile != INVALID_HANDLE_VALUE && lpBuffer) {
-        DWORD savedErr = GetLastError();
-        isPipe = (GetFileType(hFile) == FILE_TYPE_PIPE);
-        SetLastError(savedErr);
+    const uint64_t epoch = g_pipeEpoch.load();
+    if (!(epoch & 1) || !lpBuffer || nNumberOfBytesToRead < 4 || !hFile || hFile == INVALID_HANDLE_VALUE) {
+        return Orig_ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
     }
-
+    const DWORD saved = GetLastError();
+    const bool isPipe = GetFileType(hFile) == FILE_TYPE_PIPE;
+    PendingPipeRead read{hFile, static_cast<const uint8_t*>(lpBuffer), nNumberOfBytesToRead, epoch};
     if (isPipe && lpOverlapped) {
-        std::lock_guard<std::mutex> lk(g_pipeReadMutex);
-        g_pendingPipeReads[lpOverlapped] = PendingPipeRead{hFile, static_cast<const uint8_t*>(lpBuffer)};
-    }
-
-    BOOL ok = Orig_ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
-    DWORD lastErr = GetLastError();
-
-    if (isPipe) {
-        if (ok) {
-            DWORD transferred = 0;
-            if (lpNumberOfBytesRead) {
-                transferred = *lpNumberOfBytesRead;
-            } else if (lpOverlapped) {
-                transferred = static_cast<DWORD>(lpOverlapped->InternalHigh);
-            }
-            if (transferred > 0) {
-                ProcessIncomingPipeData(lpBuffer, transferred);
-            }
-            if (lpOverlapped) {
-                std::lock_guard<std::mutex> lk(g_pipeReadMutex);
-                g_pendingPipeReads.erase(lpOverlapped);
-            }
-        } else if (lastErr != ERROR_IO_PENDING && lpOverlapped) {
-            std::lock_guard<std::mutex> lk(g_pipeReadMutex);
-            g_pendingPipeReads.erase(lpOverlapped);
+        std::lock_guard<std::mutex> lock(g_pipeReadMutex);
+        if (epoch == g_pipeEpoch.load()) {
+            // Some handles use a completion API we do not observe. Discard
+            // orphaned buffer references instead of accumulating them forever.
+            if (g_pendingPipeReads.size() >= 1024) g_pendingPipeReads.clear();
+            read.id = ++g_nextReadId;
+            g_pendingPipeReads[lpOverlapped] = read;
         }
     }
-
+    SetLastError(saved);
+    BOOL ok = Orig_ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, lpNumberOfBytesRead, lpOverlapped);
+    const DWORD lastErr = GetLastError();
+    if (isPipe && (ok || lastErr != ERROR_IO_PENDING)) {
+        if (lpOverlapped && read.id) read = TakePendingRead(lpOverlapped, hFile, read.id);
+        if (ok && read.buffer && read.epoch == g_pipeEpoch.load()) {
+            DWORD transferred = 0;
+            if (lpNumberOfBytesRead) transferred = *lpNumberOfBytesRead;
+            else if (lpOverlapped) transferred = static_cast<DWORD>(lpOverlapped->InternalHigh);
+            ProcessIncomingPipeData(read, transferred);
+        }
+    }
     SetLastError(lastErr);
     return ok;
 }
@@ -338,21 +349,12 @@ BOOL WINAPI Hook_GetOverlappedResult(
     BOOL ok = Orig_GetOverlappedResult(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait);
     DWORD lastErr = GetLastError();
 
-    if (g_skinEnabled && lpOverlapped && (ok || lastErr != ERROR_IO_INCOMPLETE)) {
-        const uint8_t* buf = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(g_pipeReadMutex);
-            auto it = g_pendingPipeReads.find(lpOverlapped);
-            if (it != g_pendingPipeReads.end()) {
-                buf = it->second.buffer;
-                g_pendingPipeReads.erase(it);
-            }
-        }
-        if (ok && buf && lpNumberOfBytesTransferred && *lpNumberOfBytesTransferred > 0) {
-            ProcessIncomingPipeData(buf, *lpNumberOfBytesTransferred);
+    if ((g_pipeEpoch.load() & 1) && lpOverlapped && (ok || lastErr != ERROR_IO_INCOMPLETE)) {
+        const auto read = TakePendingRead(lpOverlapped, hFile);
+        if (ok && read.buffer && lpNumberOfBytesTransferred) {
+            ProcessIncomingPipeData(read, *lpNumberOfBytesTransferred);
         }
     }
-
     SetLastError(lastErr);
     return ok;
 }
@@ -365,21 +367,12 @@ BOOL WINAPI Hook_GetQueuedCompletionStatus(
                                              lpCompletionKey, lpOverlapped, dwMilliseconds);
     DWORD lastErr = GetLastError();
 
-    if (g_skinEnabled && lpOverlapped && *lpOverlapped) {
-        const uint8_t* buf = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(g_pipeReadMutex);
-            auto it = g_pendingPipeReads.find(*lpOverlapped);
-            if (it != g_pendingPipeReads.end()) {
-                buf = it->second.buffer;
-                g_pendingPipeReads.erase(it);
-            }
-        }
-        if (ok && buf && lpNumberOfBytesTransferred && *lpNumberOfBytesTransferred > 0) {
-            ProcessIncomingPipeData(buf, *lpNumberOfBytesTransferred);
+    if ((g_pipeEpoch.load() & 1) && lpOverlapped && *lpOverlapped) {
+        const auto read = TakePendingRead(*lpOverlapped, nullptr);
+        if (ok && read.buffer && lpNumberOfBytesTransferred) {
+            ProcessIncomingPipeData(read, *lpNumberOfBytesTransferred);
         }
     }
-
     SetLastError(lastErr);
     return ok;
 }
@@ -387,10 +380,62 @@ BOOL WINAPI Hook_GetQueuedCompletionStatus(
 // ============================================================================
 // Backdrop Window Management
 // ============================================================================
-void HideBackdropWindow() {
-    if (g_hwndBackdrop && IsWindow(g_hwndBackdrop)) {
-        Orig_ShowWindow(g_hwndBackdrop, SW_HIDE);
+struct Caret {
+    RECT bounds{};
+    bool visible = false;
+    std::vector<uint32_t> saved;
+
+    void Stop() {
+        if (g_hwndBackdrop && !saved.empty()) KillTimer(g_hwndBackdrop, kCaretTimer);
+        saved.clear();
+        visible = false;
     }
+
+    void Toggle() {
+        const auto& c = g_activeSkin.pinyinColor;
+        const uint32_t color = 0xff000000u | (uint32_t(c.r * 255 + 0.5f) << 16) |
+                               (uint32_t(c.g * 255 + 0.5f) << 8) | uint32_t(c.b * 255 + 0.5f);
+        auto* bits = reinterpret_cast<uint32_t*>(g_backdropDib.bits);
+        size_t index = 0;
+        for (LONG y = bounds.top; y < bounds.bottom; ++y) {
+            auto* row = bits + size_t(y) * g_backdropDib.width;
+            for (LONG x = bounds.left; x < bounds.right; ++x) {
+                if (visible) row[x] = saved[index];
+                else {
+                    saved[index] = row[x];
+                    row[x] = color;
+                }
+                ++index;
+            }
+        }
+        visible = !visible;
+    }
+
+    void Start(float x, float top, float bottom, float scale) {
+        const LONG width = std::max(1L, std::lround(scale));
+        const LONG left = std::lround(x) - width / 2;
+        const RECT line{left, std::lround(top), left + width, std::lround(bottom)};
+        const RECT surface{0, 0, LONG(g_backdropDib.width), LONG(g_backdropDib.height)};
+        RECT next{};
+        if (!IntersectRect(&next, &line, &surface)) {
+            Stop();
+            return;
+        }
+        // Repainting the same position must not keep postponing the blink.
+        const bool moved = saved.empty() || !EqualRect(&bounds, &next);
+        const bool draw = moved || visible;
+        bounds = next;
+        saved.resize(size_t(bounds.right - bounds.left) * (bounds.bottom - bounds.top));
+        visible = false;
+        if (draw) Toggle();
+        if (moved) SetTimer(g_hwndBackdrop, kCaretTimer, 500, nullptr);
+    }
+};
+Caret g_caret;
+
+void HideBackdropWindow() {
+    g_caret.Stop();
+    if (g_hwndBackdrop && IsWindowVisible(g_hwndBackdrop)) ShowWindow(g_hwndBackdrop, SW_HIDE);
     std::lock_guard<std::mutex> lk(g_ipcMutex);
     g_ipcPinyinText.clear();
     g_ipcFocusedIndex = 0;
@@ -399,18 +444,34 @@ void HideBackdropWindow() {
 LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (msg == WM_TIMER) {
-        CheckAndReloadSkinConfig();
-        if (!g_skinEnabled || !g_hwndCandidate || !IsWindow(g_hwndCandidate) || !IsWindowVisible(g_hwndCandidate)) {
+    if (msg != WM_TIMER) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (g_changingConfig || g_inInternalDraw) return 0;
+    if (wParam == kOwnerTimer) {
+        // Also retire the hooks if the manager exited without a final notification.
+        SyncRendererConfig(g_hSelfMod);
+        if (g_skinEnabled && IsWindowVisible(hwnd) && !IsWindowVisible(g_hwndCandidate)) HideBackdropWindow();
+    } else if (wParam == kCaretTimer && g_skinEnabled && !g_caret.saved.empty()) {
+        if (!g_hwndCandidate || !IsWindowVisible(g_hwndCandidate)) {
             HideBackdropWindow();
-        } else {
-            // Re-run the compositor so the synthetic pinyin caret can blink
-            // without requiring new input or a renderer repaint.
-            InvalidateRect(g_hwndCandidate, nullptr, FALSE);
+            return 0;
         }
-        return 0;
+        g_caret.Toggle();
+        POINT origin{};
+        SIZE size{LONG(g_backdropDib.width), LONG(g_backdropDib.height)};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UPDATELAYEREDWINDOWINFO info{};
+        info.cbSize = sizeof(info);
+        info.psize = &size;
+        info.hdcSrc = g_backdropDib.hdc;
+        info.pptSrc = &origin;
+        info.pblend = &blend;
+        info.dwFlags = ULW_ALPHA;
+        info.prcDirty = &g_caret.bounds;
+        if (!UpdateLayeredWindowIndirect(hwnd, &info)) {
+            UpdateLayeredWindow(hwnd, nullptr, nullptr, &size, g_backdropDib.hdc, &origin, 0, &blend, ULW_ALPHA);
+        }
     }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return 0;
 }
 
 HWND EnsureBackdropWindow() {
@@ -431,8 +492,9 @@ HWND EnsureBackdropWindow() {
         0, 0, 1, 1,
         nullptr, nullptr, g_hSelfMod, nullptr);
 
-    if (g_hwndBackdrop) {
-        g_backdropTimerId = SetTimer(g_hwndBackdrop, 1, 60, nullptr);
+    if (g_hwndBackdrop && !SetTimer(g_hwndBackdrop, kOwnerTimer, 1000, nullptr)) {
+        DestroyWindow(g_hwndBackdrop);
+        g_hwndBackdrop = nullptr;
     }
     return g_hwndBackdrop;
 }
@@ -442,8 +504,8 @@ HWND EnsureBackdropWindow() {
 // ============================================================================
 HRESULT STDMETHODCALLTYPE Hook_DCRT_BindDC(ID2D1DCRenderTarget* pThis, const HDC hDC, const RECT* pSubRect) {
     HRESULT hr = Orig_DCRT_BindDC(pThis, hDC, pSubRect);
-    if (!g_inInternalDraw && SUCCEEDED(hr) && hDC) {
-        std::lock_guard<std::mutex> lk(g_captureMutex);
+    if (OnRendererThread() && g_skinEnabled && !g_inInternalDraw && SUCCEEDED(hr) && hDC) {
+        if (g_hdcToRt.size() >= 128) g_hdcToRt.clear();
         g_hdcToRt[hDC] = pThis;
     }
     return hr;
@@ -451,9 +513,14 @@ HRESULT STDMETHODCALLTYPE Hook_DCRT_BindDC(ID2D1DCRenderTarget* pThis, const HDC
 
 void STDMETHODCALLTYPE Hook_RT_BeginDraw(ID2D1RenderTarget* pThis) {
     Orig_RT_BeginDraw(pThis);
-    if (g_inInternalDraw || !g_skinEnabled) return;
+    if (!OnRendererThread() || g_inInternalDraw || !g_skinEnabled) return;
 
-    std::lock_guard<std::mutex> lk(g_captureMutex);
+    // Render targets can be replaced on device or display changes. Bound
+    // retained layouts and geometry even if the host keeps creating targets.
+    if (g_rtFrames.size() >= 32 && !g_rtFrames.contains(pThis)) {
+        g_rtFrames.clear();
+        g_lastTextRt = nullptr;
+    }
     auto& frame = g_rtFrames[pThis];
     if (!frame) frame = std::make_unique<CapturedFrame>();
     frame->Clear();
@@ -464,7 +531,7 @@ void STDMETHODCALLTYPE Hook_RT_BeginDraw(ID2D1RenderTarget* pThis) {
         ID2D1Factory* hostFac = nullptr;
         pThis->GetFactory(&hostFac);
         if (hostFac) {
-            EnsureOurRenderTarget(hostFac);
+            CreateRenderTargets(hostFac);
             hostFac->Release();
         }
     }
@@ -478,9 +545,8 @@ void STDMETHODCALLTYPE Hook_RT_DrawTextLayout(
     D2D1_DRAW_TEXT_OPTIONS options)
 {
     Orig_RT_DrawTextLayout(pThis, origin, textLayout, defaultFillBrush, options);
-    if (g_inInternalDraw || !g_skinEnabled || !textLayout) return;
+    if (!OnRendererThread() || g_inInternalDraw || !g_skinEnabled || !textLayout) return;
 
-    std::lock_guard<std::mutex> lk(g_captureMutex);
     auto it = g_rtFrames.find(pThis);
     if (it == g_rtFrames.end() || !it->second) return;
 
@@ -515,9 +581,8 @@ void STDMETHODCALLTYPE Hook_RT_FillGeometry(
     ID2D1Brush* opacityBrush)
 {
     Orig_RT_FillGeometry(pThis, geometry, brush, opacityBrush);
-    if (g_inInternalDraw || !g_skinEnabled || !geometry || opacityBrush != nullptr) return;
+    if (!OnRendererThread() || g_inInternalDraw || !g_skinEnabled || !geometry || opacityBrush) return;
 
-    std::lock_guard<std::mutex> lk(g_captureMutex);
     auto it = g_rtFrames.find(pThis);
     if (it == g_rtFrames.end() || !it->second) return;
 
@@ -536,9 +601,8 @@ void STDMETHODCALLTYPE Hook_RT_FillRoundedRect(
     ID2D1Brush* brush)
 {
     Orig_RT_FillRoundedRect(pThis, roundedRect, brush);
-    if (g_inInternalDraw || !g_skinEnabled || !roundedRect) return;
+    if (!OnRendererThread() || g_inInternalDraw || !g_skinEnabled || !roundedRect) return;
 
-    std::lock_guard<std::mutex> lk(g_captureMutex);
     auto it = g_rtFrames.find(pThis);
     if (it == g_rtFrames.end() || !it->second) return;
 
@@ -564,13 +628,16 @@ void STDMETHODCALLTYPE Hook_RT_FillRoundedRect(
     }
 }
 
-HRESULT STDMETHODCALLTYPE Hook_RT_EndDraw(ID2D1RenderTarget* pThis, D2D1_TAG* tag1, D2D1_TAG* tag2) {
-    return Orig_RT_EndDraw(pThis, tag1, tag2);
-}
-
 // ============================================================================
 // Core Irregular .ssf Frame Compositor inside UpdateLayeredWindow
 // ============================================================================
+bool CheckDrawResult(HRESULT hr) {
+    if (SUCCEEDED(hr)) return true;
+    // Recreate on the next host BeginDraw. Never present a previous frame's DIB.
+    g_ourDCRT.Reset();
+    return false;
+}
+
 BOOL RenderSkinnedCandidateFrame(
     HWND hwndCand,
     HDC hdcDst,
@@ -578,20 +645,16 @@ BOOL RenderSkinnedCandidateFrame(
     SIZE* psize,
     HDC hdcSrc,
     COLORREF crKey,
-    BLENDFUNCTION* pblend,
-    DWORD dwFlags)
+    BLENDFUNCTION* pblend)
 {
     RECT wndRect{};
     GetWindowRect(hwndCand, &wndRect);
     POINT candPos = pptDst ? *pptDst : POINT{wndRect.left, wndRect.top};
     SIZE candSz   = psize  ? *psize  : SIZE{wndRect.right - wndRect.left, wndRect.bottom - wndRect.top};
-    if (candSz.cx <= 0 || candSz.cy <= 0) {
-        return Orig_UpdateLayeredWindow(hwndCand, hdcDst, pptDst, psize, hdcSrc, nullptr, crKey, pblend, dwFlags);
-    }
+    if (candSz.cx <= 0 || candSz.cy <= 0) return FALSE;
 
     CapturedFrame* frame = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_captureMutex);
         auto hit = g_hdcToRt.find(hdcSrc);
         if (hit != g_hdcToRt.end()) {
             auto fit = g_rtFrames.find(hit->second);
@@ -601,14 +664,11 @@ BOOL RenderSkinnedCandidateFrame(
             auto fit = g_rtFrames.find(g_lastTextRt);
             if (fit != g_rtFrames.end() && fit->second && !fit->second->texts.empty()) {
                 frame = fit->second.get();
-                if (hdcSrc) g_hdcToRt[hdcSrc] = g_lastTextRt;
             }
         }
     }
 
-    if (!frame || frame->texts.empty() || !g_ourDCRT) {
-        return Orig_UpdateLayeredWindow(hwndCand, hdcDst, pptDst, psize, hdcSrc, nullptr, crKey, pblend, dwFlags);
-    }
+    if (!frame || frame->texts.empty() || !g_ourDCRT) return FALSE;
 
     EnsureDWriteAndValidateFont();
 
@@ -628,29 +688,30 @@ BOOL RenderSkinnedCandidateFrame(
     bool hasSeparatePinyinRow = (maxTop - minTop) > (12.0f * uiScale);
     float pinyinThresholdY = minTop + 10.0f * uiScale;
 
-    // Count distinct Y rows below Pinyin to detect Horizontal vs Vertical mode
-    std::vector<float> candRowTops;
+    // The second distinct candidate row is enough to select a vertical skin.
+    bool isVertical = false;
+    bool foundRow = false;
+    float firstRow = 0;
     for (const auto& t : frame->texts) {
         if (hasSeparatePinyinRow && t.pxTop <= pinyinThresholdY) continue;
-        bool merged = false;
-        for (float ry : candRowTops) {
-            if (std::abs(t.pxTop - ry) <= 10.0f * uiScale) { merged = true; break; }
+        if (!foundRow) {
+            firstRow = t.pxTop;
+            foundRow = true;
+        } else if (std::abs(t.pxTop - firstRow) > 10.0f * uiScale) {
+            isVertical = true;
+            break;
         }
-        if (!merged) candRowTops.push_back(t.pxTop);
     }
-    bool isVertical = candRowTops.size() >= 2;
 
     const SkinScheme* scheme = isVertical ? g_activeSkin.BestVerticalScheme() : g_activeSkin.BestHorizontalScheme();
-    if (!scheme) {
-        return Orig_UpdateLayeredWindow(hwndCand, hdcDst, pptDst, psize, hdcSrc, nullptr, crKey, pblend, dwFlags);
-    }
+    if (!scheme) return FALSE;
 
     // Snapshot latest inline Pinyin & focusedIndex from Named Pipe IPC
     std::wstring ipcPinyin;
     uint32_t ipcFocusedIdx = 0;
     {
         std::lock_guard<std::mutex> lk(g_ipcMutex);
-        ipcPinyin = g_ipcPinyinText;
+        if (!hasSeparatePinyinRow) ipcPinyin = g_ipcPinyinText;
         ipcFocusedIdx = g_ipcFocusedIndex;
     }
 
@@ -693,23 +754,23 @@ BOOL RenderSkinnedCandidateFrame(
     }
 
     // Build synthetic IDWriteTextLayout for inline Pinyin when WeType uses TSF inline preedit (pyCount == 0)
-    IDWriteTextFormat* synthPyFmt = nullptr;
-    IDWriteTextLayout* synthPyLayout = nullptr;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> synthPyLayout;
     float synthPyWidthPx = 0.0f;
     if (pyCount == 0 && !ipcPinyin.empty() && g_dwriteFactory) {
         const wchar_t* fontName = g_customFontExists ? g_activeSkin.fontCh.c_str() : L"Microsoft YaHei";
         float dipFontSz = (g_activeSkin.fontSize * uiScale) / dpiRatioY;
-        if (SUCCEEDED(g_dwriteFactory->CreateTextFormat(
+        if (!g_pinyinFormat || g_pinyinFormat->GetFontSize() != dipFontSz) {
+            g_dwriteFactory->CreateTextFormat(
                 fontName, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL, dipFontSz, L"zh-CN", &synthPyFmt)) && synthPyFmt) {
-            if (SUCCEEDED(g_dwriteFactory->CreateTextLayout(
-                    ipcPinyin.c_str(), static_cast<UINT32>(ipcPinyin.size()),
-                    synthPyFmt, 3000.0f, 100.0f, &synthPyLayout)) && synthPyLayout) {
-                DWRITE_TEXT_METRICS ptm{};
-                if (SUCCEEDED(synthPyLayout->GetMetrics(&ptm))) {
-                    synthPyWidthPx = ptm.widthIncludingTrailingWhitespace * dpiRatioX;
-                    pyHeight = std::max(pyHeight, ptm.height * dpiRatioY);
-                }
+                DWRITE_FONT_STRETCH_NORMAL, dipFontSz, L"zh-CN", g_pinyinFormat.ReleaseAndGetAddressOf());
+        }
+        if (g_pinyinFormat && SUCCEEDED(g_dwriteFactory->CreateTextLayout(
+                ipcPinyin.c_str(), static_cast<UINT32>(ipcPinyin.size()),
+                g_pinyinFormat.Get(), 3000.0f, 100.0f, synthPyLayout.GetAddressOf()))) {
+            DWRITE_TEXT_METRICS ptm{};
+            if (SUCCEEDED(synthPyLayout->GetMetrics(&ptm))) {
+                synthPyWidthPx = ptm.widthIncludingTrailingWhitespace * dpiRatioX;
+                pyHeight = std::max(pyHeight, ptm.height * dpiRatioY);
             }
         }
     }
@@ -781,7 +842,8 @@ BOOL RenderSkinnedCandidateFrame(
     }
 
     // Collect candidate text indices sorted left-to-right (or top-to-bottom in vertical mode)
-    std::vector<size_t> candIndices;
+    auto& candIndices = frame->candidateIndices;
+    candIndices.clear();
     for (size_t i = 0; i < frame->texts.size(); ++i) {
         if (hasSeparatePinyinRow && frame->texts[i].pxTop <= pinyinThresholdY) continue;
         candIndices.push_back(i);
@@ -804,7 +866,8 @@ BOOL RenderSkinnedCandidateFrame(
     bool useBrightContrast = (!hasSelSpan && brightCount >= 1 && darkCount >= 1);
 
     // Signal 4: Cluster candidate items (e.g. "1" + "显示") for focusedIndex fallback
-    std::vector<int> itemCluster(frame->texts.size(), -1);
+    auto& itemCluster = frame->clusters;
+    itemCluster.assign(frame->texts.size(), -1);
     int clusterId = -1;
     float prevRight = -1e9f, prevTop = -1e9f;
     for (size_t idx : candIndices) {
@@ -825,39 +888,25 @@ BOOL RenderSkinnedCandidateFrame(
     int targetCluster = (clusterId >= 0 && static_cast<int>(ipcFocusedIdx) <= clusterId)
                             ? static_cast<int>(ipcFocusedIdx) : 0;
 
-    g_inInternalDraw = true;
-
     // 1. Render 9-slice irregular .ssf skin + Pinyin row onto Backdrop Layered Window
-    HWND hwndBg = EnsureBackdropWindow();
-    if (hwndBg && g_backdropDib.Ensure(skinW, skinH)) {
-        std::vector<uint8_t> sliced;
-        if (!scheme->isSplit) {
-            RenderNineSliceBGRA(scheme->pic, scheme->layoutH, scheme->layoutV, uiScale, skinW, skinH, sliced);
-            std::memcpy(g_backdropDib.bits, sliced.data(), sliced.size());
-        } else {
-            uint32_t pyBoxH = static_cast<uint32_t>(std::ceil(pt + ssfPinyinH + pb));
-            uint32_t zwBoxH = (skinH > pyBoxH) ? (skinH - pyBoxH) : 32;
-            if (scheme->pinyinPic.Valid()) {
-                uint32_t pyBoxW = static_cast<uint32_t>(std::ceil(std::max<float>(scheme->pinyinPic.width * uiScale, pl + pyContentW + pr)));
-                pyBoxW = std::min(pyBoxW, skinW);
-                RenderNineSliceBGRA(scheme->pinyinPic, scheme->pinyinLayoutH, scheme->pinyinLayoutV, uiScale, pyBoxW, pyBoxH, sliced);
-                for (uint32_t y = 0; y < pyBoxH && y < skinH; ++y) {
-                    std::memcpy(g_backdropDib.bits + static_cast<size_t>(y) * skinW * 4,
-                                sliced.data() + static_cast<size_t>(y) * pyBoxW * 4, pyBoxW * 4);
-                }
-            }
-            RenderNineSliceBGRA(scheme->zhongwenPic, scheme->zhongwenLayoutH, scheme->zhongwenLayoutV, uiScale, skinW, zwBoxH, sliced);
-            for (uint32_t y = 0; y < zwBoxH && (pyBoxH + y) < skinH; ++y) {
-                std::memcpy(g_backdropDib.bits + static_cast<size_t>(pyBoxH + y) * skinW * 4,
-                            sliced.data() + static_cast<size_t>(y) * skinW * 4, skinW * 4);
-            }
+    HWND hwndBg = g_hwndBackdrop;
+    if (!hwndBg || !g_backdropDib.Ensure(skinW, skinH)) return FALSE;
+    {
+        BackgroundLayout layout{scheme, g_loadedGeneration, uiScale, skinW, skinH};
+        if (scheme->isSplit) {
+            const float pyWidth = std::max(scheme->pinyinPic.width * uiScale, pl + pyContentW + pr);
+            layout.pinyinWidth = static_cast<uint32_t>(std::clamp(std::ceil(pyWidth), 0.0f, float(skinW)));
+            layout.pinyinHeight = static_cast<uint32_t>(std::clamp(std::ceil(pt + ssfPinyinH + pb), 0.0f, float(skinH)));
         }
+        auto* scaler = g_backgroundTarget ? g_backgroundTarget.Get() : g_ourDCRT.Get();
+        g_background.Paint(layout, scaler, g_backdropDib.hdc, g_backdropDib.bits);
 
         // Draw Pinyin text onto Backdrop at exact (pl, pt) — either from native row or IPC inline Pinyin
         if (pyCount > 0 || synthPyLayout != nullptr) {
             RECT bgSubRect{0, 0, static_cast<LONG>(skinW), static_cast<LONG>(skinH)};
             g_ourDCRT->SetDpi(frame->dpiX, frame->dpiY);
-            if (SUCCEEDED(g_ourDCRT->BindDC(g_backdropDib.hdc, &bgSubRect))) {
+            if (!CheckDrawResult(g_ourDCRT->BindDC(g_backdropDib.hdc, &bgSubRect))) return FALSE;
+            {
                 g_ourDCRT->BeginDraw();
                 ID2D1SolidColorBrush* pyBrush = nullptr;
                 g_ourDCRT->CreateSolidColorBrush(g_activeSkin.pinyinColor, &pyBrush);
@@ -877,26 +926,17 @@ BOOL RenderSkinnedCandidateFrame(
                         }
                     } else if (synthPyLayout) {
                         D2D1_POINT_2F drawPt{pl / dpiRatioX, pt / dpiRatioY};
-                        g_ourDCRT->DrawTextLayout(drawPt, synthPyLayout, pyBrush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-                    }
-
-                    // WeType's inline preedit cursor is not always present in
-                    // the captured DirectWrite frame. Draw a native-looking
-                    // blinking caret at the end of the pinyin row.
-                    if ((GetTickCount64() % 1000ULL) < 500ULL) {
-                        float caretX = pl + pyContentW;
-                        if (pyCount > 0) caretX = pl + std::max(0.0f, pyRight - pyLeft);
-                        const float caretTop = pt + 1.0f * uiScale;
-                        const float caretBottom = pt + ssfPinyinH;
-                        g_ourDCRT->DrawLine(
-                            D2D1::Point2F(caretX / dpiRatioX, caretTop / dpiRatioY),
-                            D2D1::Point2F(caretX / dpiRatioX, caretBottom / dpiRatioY),
-                            pyBrush, std::max(1.0f, uiScale));
+                        g_ourDCRT->DrawTextLayout(drawPt, synthPyLayout.Get(), pyBrush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                     }
                 }
                 if (pyBrush) pyBrush->Release();
-                g_ourDCRT->EndDraw();
+                if (!CheckDrawResult(g_ourDCRT->EndDraw())) return FALSE;
+                GdiFlush();
+                const float caretX = pl + (pyCount ? std::max(0.0f, pyRight - pyLeft) : pyContentW);
+                g_caret.Start(caretX, pt + uiScale, pt + ssfPinyinH, uiScale);
             }
+        } else {
+            g_caret.Stop();
         }
 
         POINT ptBgDst{backdropX, backdropY};
@@ -907,20 +947,21 @@ BOOL RenderSkinnedCandidateFrame(
         bf.SourceConstantAlpha = 255;
         bf.AlphaFormat = AC_SRC_ALPHA;
 
-        Orig_UpdateLayeredWindow(hwndBg, nullptr, &ptBgDst, &szBg, g_backdropDib.hdc, &ptZero, 0, &bf, ULW_ALPHA);
-        Orig_SetWindowPos(hwndBg, hwndCand, backdropX, backdropY, static_cast<int>(skinW), static_cast<int>(skinH),
-                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (!Orig_UpdateLayeredWindow(hwndBg, nullptr, &ptBgDst, &szBg, g_backdropDib.hdc,
+                                      &ptZero, 0, &bf, ULW_ALPHA)) return FALSE;
+        if (!IsWindowVisible(hwndBg) || GetWindow(hwndBg, GW_HWNDPREV) != hwndCand) {
+            SetWindowPos(hwndBg, hwndCand, 0, 0, 0, 0,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+        }
     }
 
-    if (synthPyLayout) synthPyLayout->Release();
-    if (synthPyFmt) synthPyFmt->Release();
-
     // 2. Render Candidate row texts + hover pill + small icons onto transparent hwndCand surface
-    BOOL result = FALSE;
-    if (g_candDib.Ensure(static_cast<uint32_t>(candSz.cx), static_cast<uint32_t>(candSz.cy))) {
+    if (!g_candDib.Ensure(static_cast<uint32_t>(candSz.cx), static_cast<uint32_t>(candSz.cy))) return FALSE;
+    {
         RECT candRect{0, 0, candSz.cx, candSz.cy};
         g_ourDCRT->SetDpi(frame->dpiX, frame->dpiY);
-        if (SUCCEEDED(g_ourDCRT->BindDC(g_candDib.hdc, &candRect))) {
+        if (!CheckDrawResult(g_ourDCRT->BindDC(g_candDib.hdc, &candRect))) return FALSE;
+        {
             g_ourDCRT->BeginDraw();
             g_ourDCRT->Clear(D2D1::ColorF(0, 0, 0, 0));
 
@@ -986,7 +1027,7 @@ BOOL RenderSkinnedCandidateFrame(
             if (hoverBrush) hoverBrush->Release();
             if (normBrush) normBrush->Release();
             if (firstBrush) firstBrush->Release();
-            g_ourDCRT->EndDraw();
+            if (!CheckDrawResult(g_ourDCRT->EndDraw())) return FALSE;
         }
 
         POINT ptZero{0, 0};
@@ -994,13 +1035,8 @@ BOOL RenderSkinnedCandidateFrame(
         bf.BlendOp = AC_SRC_OVER;
         bf.SourceConstantAlpha = pblend ? pblend->SourceConstantAlpha : 255;
         bf.AlphaFormat = AC_SRC_ALPHA;
-        result = Orig_UpdateLayeredWindow(hwndCand, hdcDst, &candPos, &candSz, g_candDib.hdc, &ptZero, crKey, &bf, ULW_ALPHA);
-    } else {
-        result = Orig_UpdateLayeredWindow(hwndCand, hdcDst, pptDst, psize, hdcSrc, nullptr, crKey, pblend, dwFlags);
+        return Orig_UpdateLayeredWindow(hwndCand, hdcDst, &candPos, &candSz, g_candDib.hdc, &ptZero, crKey, &bf, ULW_ALPHA);
     }
-
-    g_inInternalDraw = false;
-    return result;
 }
 
 // ============================================================================
@@ -1010,24 +1046,27 @@ BOOL WINAPI Hook_UpdateLayeredWindow(
     HWND hWnd, HDC hdcDst, POINT* pptDst, SIZE* psize,
     HDC hdcSrc, POINT* pptSrc, COLORREF crKey, BLENDFUNCTION* pblend, DWORD dwFlags)
 {
-    CheckAndReloadSkinConfig();
-
-    if (g_skinEnabled) {
+    if (OnRendererThread() && g_skinEnabled && !g_inInternalDraw) {
         if (IsWindowOfClass(hWnd, kWeTypeDecorationClass)) {
             g_hwndDecoration = hWnd;
-            Orig_ShowWindow(hWnd, SW_HIDE);
+            ShowWindow(hWnd, SW_HIDE);
             return TRUE;
         }
         if (IsWindowOfClass(hWnd, kWeTypeCandidateClass)) {
             g_hwndCandidate = hWnd;
-            return RenderSkinnedCandidateFrame(hWnd, hdcDst, pptDst, psize, hdcSrc, crKey, pblend, dwFlags);
+            g_inInternalDraw = true;
+            const BOOL rendered = RenderSkinnedCandidateFrame(hWnd, hdcDst, pptDst, psize, hdcSrc, crKey, pblend);
+            g_inInternalDraw = false;
+            if (rendered) return TRUE;
+            HideBackdropWindow();
         }
     }
     return Orig_UpdateLayeredWindow(hWnd, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags);
 }
 
 BOOL WINAPI Hook_ShowWindow(HWND hWnd, int nCmdShow) {
-    if (g_skinEnabled && IsWindowOfClass(hWnd, kWeTypeDecorationClass) && nCmdShow != SW_HIDE) {
+    if (!OnRendererThread() || !g_skinEnabled) return Orig_ShowWindow(hWnd, nCmdShow);
+    if (IsWindowOfClass(hWnd, kWeTypeDecorationClass) && nCmdShow != SW_HIDE) {
         g_hwndDecoration = hWnd;
         return Orig_ShowWindow(hWnd, SW_HIDE);
     }
@@ -1042,7 +1081,10 @@ BOOL WINAPI Hook_ShowWindow(HWND hWnd, int nCmdShow) {
 }
 
 BOOL WINAPI Hook_SetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags) {
-    if (g_skinEnabled && IsWindowOfClass(hWnd, kWeTypeDecorationClass) && (uFlags & SWP_SHOWWINDOW)) {
+    if (!OnRendererThread() || !g_skinEnabled) {
+        return Orig_SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+    }
+    if (IsWindowOfClass(hWnd, kWeTypeDecorationClass) && (uFlags & SWP_SHOWWINDOW)) {
         uFlags = (uFlags & ~SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
     }
     BOOL res = Orig_SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
@@ -1058,7 +1100,44 @@ BOOL WINAPI Hook_SetWindowPos(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int
 // ============================================================================
 // PE IAT Patcher & COM VTable Patcher
 // ============================================================================
-bool PatchModuleIAT(HMODULE hMod, const char* dllName, const char* funcName, void* newFunc, void** origFuncOut) {
+struct InstalledSlot {
+    void** slot;
+    void* previous;
+    void* replacement;
+};
+std::vector<InstalledSlot> g_installedSlots;
+
+void RestoreSlots() {
+    for (const auto& entry : g_installedSlots) {
+        DWORD protection = 0;
+        if (VirtualProtect(entry.slot, sizeof(void*), PAGE_READWRITE, &protection)) {
+            // Another component may have replaced the slot since installation.
+            InterlockedCompareExchangePointer(entry.slot, entry.previous, entry.replacement);
+            VirtualProtect(entry.slot, sizeof(void*), protection, &protection);
+        }
+    }
+    g_installedSlots.clear();
+}
+
+template <typename Fn>
+bool PatchSlot(void** slot, Fn replacement, Fn& original) {
+    auto previous = reinterpret_cast<Fn>(*slot);
+    // Workers from a previous activation may still be using the original
+    // function. Never change it or overwrite a different component's hook.
+    if (!previous || previous == replacement || (original && previous != original)) return false;
+    DWORD protection = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return false;
+    if (!original) original = previous;
+    void* hook = reinterpret_cast<void*>(replacement);
+    void* expected = reinterpret_cast<void*>(previous);
+    const bool installed = InterlockedCompareExchangePointer(slot, hook, expected) == expected;
+    VirtualProtect(slot, sizeof(void*), protection, &protection);
+    if (installed) g_installedSlots.push_back({slot, expected, hook});
+    return installed;
+}
+
+template <typename Fn>
+bool PatchModuleIAT(HMODULE hMod, const char* dllName, const char* funcName, Fn newFunc, Fn& original) {
     if (!hMod) return false;
     auto* base = reinterpret_cast<uint8_t*>(hMod);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -1074,38 +1153,19 @@ bool PatchModuleIAT(HMODULE hMod, const char* dllName, const char* funcName, voi
         const char* modName = reinterpret_cast<const char*>(base + desc->Name);
         if (_stricmp(modName, dllName) != 0) continue;
 
-        auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        if (!desc->OriginalFirstThunk) return false;
+        auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->OriginalFirstThunk);
         auto* iatThunk  = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
 
         for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
             if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) continue;
             auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
             if (strcmp(reinterpret_cast<const char*>(byName->Name), funcName) == 0) {
-                DWORD oldProt = 0;
-                if (VirtualProtect(&iatThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt)) {
-                    if (origFuncOut && *origFuncOut == nullptr) {
-                        *origFuncOut = reinterpret_cast<void*>(iatThunk->u1.Function);
-                    }
-                    iatThunk->u1.Function = reinterpret_cast<ULONG_PTR>(newFunc);
-                    VirtualProtect(&iatThunk->u1.Function, sizeof(void*), oldProt, &oldProt);
-                    return true;
-                }
+                return PatchSlot(reinterpret_cast<void**>(&iatThunk->u1.Function), newFunc, original);
             }
         }
     }
     return false;
-}
-
-template <typename Fn>
-void PatchVtableSlot(void** vtbl, size_t index, Fn hookFn, Fn* origOut) {
-    DWORD oldProt = 0;
-    if (VirtualProtect(&vtbl[index], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-        if (origOut && *origOut == nullptr) {
-            *origOut = reinterpret_cast<Fn>(vtbl[index]);
-        }
-        vtbl[index] = reinterpret_cast<void*>(hookFn);
-        VirtualProtect(&vtbl[index], sizeof(void*), oldProt, &oldProt);
-    }
 }
 
 bool InstallD2DVtableHooks() {
@@ -1118,187 +1178,169 @@ bool InstallD2DVtableHooks() {
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
     ID2D1DCRenderTarget* tmpRT = nullptr;
     HRESULT hr = tmpFac->CreateDCRenderTarget(&props, &tmpRT);
+    bool installed = false;
     if (SUCCEEDED(hr) && tmpRT) {
-        g_dcrtVtable = *reinterpret_cast<void***>(tmpRT);
-        PatchVtableSlot(g_dcrtVtable, 19, Hook_RT_FillRoundedRect, &Orig_RT_FillRoundedRect);
-        PatchVtableSlot(g_dcrtVtable, 23, Hook_RT_FillGeometry,    &Orig_RT_FillGeometry);
-        PatchVtableSlot(g_dcrtVtable, 28, Hook_RT_DrawTextLayout,  &Orig_RT_DrawTextLayout);
-        PatchVtableSlot(g_dcrtVtable, 48, Hook_RT_BeginDraw,       &Orig_RT_BeginDraw);
-        PatchVtableSlot(g_dcrtVtable, 49, Hook_RT_EndDraw,         &Orig_RT_EndDraw);
-        PatchVtableSlot(g_dcrtVtable, 57, Hook_DCRT_BindDC,        &Orig_DCRT_BindDC);
+        void** table = *reinterpret_cast<void***>(tmpRT);
+        installed = PatchSlot(&table[19], Hook_RT_FillRoundedRect, Orig_RT_FillRoundedRect) &&
+                    PatchSlot(&table[23], Hook_RT_FillGeometry, Orig_RT_FillGeometry) &&
+                    PatchSlot(&table[28], Hook_RT_DrawTextLayout, Orig_RT_DrawTextLayout) &&
+                    PatchSlot(&table[48], Hook_RT_BeginDraw, Orig_RT_BeginDraw) &&
+                    PatchSlot(&table[57], Hook_DCRT_BindDC, Orig_DCRT_BindDC);
         tmpRT->Release();
     }
     tmpFac->Release();
-    return g_dcrtVtable != nullptr;
+    return installed;
+}
+
+bool InstallRendererHooks(HMODULE self) {
+    wchar_t path[MAX_PATH * 2]{};
+    if (!GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)))) return false;
+    const wchar_t* name = wcsrchr(path, L'\\');
+    if (!name || _wcsicmp(name + 1, L"wetype_renderer.exe") != 0) return false;
+
+    // Removing a window hook cannot unwind an I/O worker blocked in the OS.
+    // Its return address must remain valid, even after the last manager exits.
+    // Pin only the renderer's copy, before exposing any callbacks to the host.
+    if (!g_hSelfMod && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                          GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                          reinterpret_cast<LPCWSTR>(self), &g_hSelfMod)) return false;
+    if (!EnsureBackdropWindow()) return false;
+    g_installedSlots.reserve(11);
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!InstallD2DVtableHooks() || !PatchModuleIAT(exe, "USER32.dll", "UpdateLayeredWindow",
+                                                   Hook_UpdateLayeredWindow, Orig_UpdateLayeredWindow)) {
+        return false;
+    }
+    PatchModuleIAT(exe, "USER32.dll", "ShowWindow", Hook_ShowWindow, Orig_ShowWindow);
+    PatchModuleIAT(exe, "USER32.dll", "SetWindowPos", Hook_SetWindowPos, Orig_SetWindowPos);
+    PatchModuleIAT(exe, "KERNEL32.dll", "ReadFile", Hook_ReadFile, Orig_ReadFile);
+    PatchModuleIAT(exe, "KERNEL32.dll", "GetOverlappedResult", Hook_GetOverlappedResult, Orig_GetOverlappedResult);
+    PatchModuleIAT(exe, "KERNEL32.dll", "GetQueuedCompletionStatus", Hook_GetQueuedCompletionStatus, Orig_GetQueuedCompletionStatus);
+    return true;
+}
+
+void CloseConfig() {
+    if (g_pSharedCfg) { UnmapViewOfFile(g_pSharedCfg); g_pSharedCfg = nullptr; }
+    if (g_hSharedMap) { CloseHandle(g_hSharedMap); g_hSharedMap = nullptr; }
+    if (g_managerProcess) { CloseHandle(g_managerProcess); g_managerProcess = nullptr; }
+    g_loadedSequence = 0;
+}
+
+// Runs on the window thread, outside DllMain and outside any drawing callback.
+void RetireRenderer() {
+    g_skinEnabled = false;
+    if (g_pipeEpoch.load() & 1) ++g_pipeEpoch;
+    RestoreSlots();
+    HideBackdropWindow();
+    if (g_hwndBackdrop) {
+        KillTimer(g_hwndBackdrop, kOwnerTimer);
+        DestroyWindow(g_hwndBackdrop);
+        g_hwndBackdrop = nullptr;
+        UnregisterClassW(kSkinBackdropClass, g_hSelfMod);
+    }
+    if (g_hwndCandidate && IsWindowVisible(g_hwndCandidate)) {
+        InvalidateRect(g_hwndCandidate, nullptr, FALSE);
+        if (IsWindowOfClass(g_hwndDecoration, kWeTypeDecorationClass)) {
+            ShowWindow(g_hwndDecoration, SW_SHOWNOACTIVATE);
+        }
+    }
+    g_hwndCandidate = nullptr;
+    g_hwndDecoration = nullptr;
+    g_rtFrames.clear();
+    g_hdcToRt.clear();
+    g_lastTextRt = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_pipeReadMutex);
+        g_pendingPipeReads.clear();
+    }
+    g_ourDCRT.Reset();
+    g_backgroundTarget.Reset();
+    g_pinyinFormat.Reset();
+    if (g_dwriteFactory) { g_dwriteFactory->Release(); g_dwriteFactory = nullptr; }
+    g_candDib.Release();
+    g_backdropDib.Release();
+    g_activeSkin = {};
+    g_background = {};
+    CloseConfig();
+    g_rendererThread.store(0, std::memory_order_release);
+}
+
+void UpdateRenderer(HMODULE self) {
+    if (!g_pSharedCfg) {
+        g_hSharedMap = OpenFileMappingW(FILE_MAP_WRITE, FALSE, kSharedMemName);
+        if (!g_hSharedMap) return;
+        g_pSharedCfg = static_cast<SharedSkinConfig*>(
+            MapViewOfFile(g_hSharedMap, FILE_MAP_WRITE, 0, 0, sizeof(SharedSkinConfig)));
+        if (!g_pSharedCfg) {
+            CloseConfig();
+            return;
+        }
+    }
+    const bool ownerGone = g_managerProcess && WaitForSingleObject(g_managerProcess, 0) != WAIT_TIMEOUT;
+    if (g_skinEnabled && !ownerGone && g_loadedSequence == g_pSharedCfg->sequence) return;
+    SharedSkinConfig next{};
+    if (!ReadSkinConfig(*g_pSharedCfg, next)) {
+        if (ownerGone || !g_skinEnabled) RetireRenderer();
+        return;
+    }
+    if (!next.enabled || next.renderer_thread != GetCurrentThreadId() || !next.ssf_path[0] ||
+        next.failed_sequence == next.sequence) {
+        RetireRenderer();
+        return;
+    }
+    if (g_managerProcess && (ownerGone || GetProcessId(g_managerProcess) != next.manager_pid)) {
+        CloseHandle(g_managerProcess);
+        g_managerProcess = nullptr;
+    }
+    if (!g_managerProcess) {
+        g_managerProcess = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, next.manager_pid);
+    }
+    SsfSkin skin;
+    if (!g_managerProcess || WaitForSingleObject(g_managerProcess, 0) != WAIT_TIMEOUT ||
+        !LoadSsfSkin(next.ssf_path, skin, nullptr) || (!g_skinEnabled && !InstallRendererHooks(self))) {
+        InterlockedExchange(&g_pSharedCfg->failed_sequence, next.sequence);
+        RetireRenderer();
+        return;
+    }
+    if (next.sequence != g_pSharedCfg->sequence) {
+        RetireRenderer();
+        return;
+    }
+    g_rendererThread.store(GetCurrentThreadId(), std::memory_order_release);
+    g_caret.Stop();
+    g_activeSkin = std::move(skin);
+    g_pinyinFormat.Reset();
+    g_background = {};
+    g_fontValidated = false;
+    g_loadedGeneration = next.generation;
+    g_loadedSequence = next.sequence;
+    if (!g_skinEnabled) ++g_pipeEpoch;
+    g_skinEnabled = true;
+    InterlockedExchange(&g_pSharedCfg->applied_sequence, g_loadedSequence);
+    if (g_hwndCandidate && IsWindow(g_hwndCandidate)) InvalidateRect(g_hwndCandidate, nullptr, FALSE);
 }
 
 } // namespace
 
-void CheckAndReloadSkinConfig() {
-    if (!g_hSharedMap) {
-        g_hSharedMap = OpenFileMappingW(FILE_MAP_READ, FALSE, kSharedMemName);
-        if (g_hSharedMap) {
-            g_pSharedCfg = static_cast<const SharedSkinConfig*>(
-                MapViewOfFile(g_hSharedMap, FILE_MAP_READ, 0, 0, sizeof(SharedSkinConfig)));
-        }
-    }
-    if (!g_hReloadEvent) {
-        g_hReloadEvent = OpenEventW(SYNCHRONIZE, FALSE, kReloadEventName);
-    }
-
-    bool forceDiskCheck = false;
-    if (g_hReloadEvent && WaitForSingleObject(g_hReloadEvent, 0) == WAIT_OBJECT_0) {
-        forceDiskCheck = true;
-    }
-
-    bool wantEnabled = g_skinEnabled;
-    uint32_t targetGen = g_loadedGeneration;
-    std::wstring targetPath = g_loadedSsfPath;
-
-    if (g_pSharedCfg && g_pSharedCfg->magic == kSharedSkinMagic) {
-        wantEnabled = (g_pSharedCfg->enabled != 0);
-        targetGen = g_pSharedCfg->generation;
-        targetPath = g_pSharedCfg->ssf_path;
-    } else if (forceDiskCheck || g_loadedGeneration == 0) {
-        LoadDiskConfig(GetModuleDir(g_hSelfMod), wantEnabled, targetPath, targetGen);
-    }
-
-    if (targetGen == g_loadedGeneration && wantEnabled == g_skinEnabled) {
-        return;
-    }
-
-    g_loadedGeneration = targetGen;
-    if (!wantEnabled || targetPath.empty()) {
-        g_skinEnabled = false;
-        HideBackdropWindow();
-        if (g_hwndCandidate && IsWindow(g_hwndCandidate)) {
-            InvalidateRect(g_hwndCandidate, nullptr, FALSE);
-        }
-        return;
-    }
-
-    SsfSkin newSkin;
-    if (LoadSsfSkin(targetPath, newSkin, nullptr)) {
-        g_activeSkin = std::move(newSkin);
-        g_loadedSsfPath = targetPath;
-        g_fontValidated = false;
-        g_skinEnabled = true;
-        if (g_hwndDecoration && IsWindow(g_hwndDecoration)) {
-            Orig_ShowWindow(g_hwndDecoration, SW_HIDE);
-        }
-        if (g_hwndCandidate && IsWindow(g_hwndCandidate)) {
-            InvalidateRect(g_hwndCandidate, nullptr, FALSE);
-        }
-    } else {
-        g_skinEnabled = false;
-        HideBackdropWindow();
-    }
-}
-
-void EnsureRendererHooksInstalled(HMODULE hSelfModule) {
-    if (g_hooksInstalled) return;
-    g_hSelfMod = hSelfModule;
-
-    wchar_t exePath[MAX_PATH * 2] = {};
-    GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
-    std::wstring exeLower(exePath);
-    std::transform(exeLower.begin(), exeLower.end(), exeLower.begin(), ::towlower);
-    if (exeLower.find(L"wetype_renderer.exe") == std::wstring::npos) {
-        return;
-    }
-
-    g_hooksInstalled = true;
-    HMODULE hExe = GetModuleHandleW(nullptr);
-    void* origUlw  = nullptr;
-    void* origSw   = nullptr;
-    void* origSwp  = nullptr;
-    void* origRf   = nullptr;
-    void* origGor  = nullptr;
-    void* origGqcs = nullptr;
-
-    PatchModuleIAT(hExe, "USER32.dll",   "UpdateLayeredWindow",       reinterpret_cast<void*>(Hook_UpdateLayeredWindow),       &origUlw);
-    PatchModuleIAT(hExe, "USER32.dll",   "ShowWindow",                reinterpret_cast<void*>(Hook_ShowWindow),                &origSw);
-    PatchModuleIAT(hExe, "USER32.dll",   "SetWindowPos",              reinterpret_cast<void*>(Hook_SetWindowPos),              &origSwp);
-    PatchModuleIAT(hExe, "KERNEL32.dll", "ReadFile",                  reinterpret_cast<void*>(Hook_ReadFile),                  &origRf);
-    PatchModuleIAT(hExe, "KERNEL32.dll", "GetOverlappedResult",       reinterpret_cast<void*>(Hook_GetOverlappedResult),       &origGor);
-    PatchModuleIAT(hExe, "KERNEL32.dll", "GetQueuedCompletionStatus", reinterpret_cast<void*>(Hook_GetQueuedCompletionStatus), &origGqcs);
-
-    if (origUlw)  Orig_UpdateLayeredWindow       = reinterpret_cast<PFN_UpdateLayeredWindow>(origUlw);
-    if (origSw)   Orig_ShowWindow                = reinterpret_cast<PFN_ShowWindow>(origSw);
-    if (origSwp)  Orig_SetWindowPos              = reinterpret_cast<PFN_SetWindowPos>(origSwp);
-    if (origRf)   Orig_ReadFile                  = reinterpret_cast<PFN_ReadFile>(origRf);
-    if (origGor)  Orig_GetOverlappedResult       = reinterpret_cast<PFN_GetOverlappedResult>(origGor);
-    if (origGqcs) Orig_GetQueuedCompletionStatus = reinterpret_cast<PFN_GetQueuedCompletionStatus>(origGqcs);
-
-    InstallD2DVtableHooks();
-    CheckAndReloadSkinConfig();
+void SyncRendererConfig(HMODULE self) {
+    const DWORD owner = g_rendererThread.load(std::memory_order_acquire);
+    if (owner && owner != GetCurrentThreadId()) return;
+    if (g_changingConfig.exchange(true)) return;
+    if (!g_inInternalDraw) UpdateRenderer(self);
+    g_changingConfig.store(false);
 }
 
 void OnCandidateWndProcMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM /*lParam*/) {
-    if (msg == WM_SHOWWINDOW && wParam == FALSE) {
-        if (hwnd == g_hwndCandidate || IsWindowOfClass(hwnd, kWeTypeCandidateClass)) {
-            HideBackdropWindow();
-        }
+    if (!OnRendererThread() || !g_skinEnabled) return;
+    if (msg == WM_SHOWWINDOW && !wParam && hwnd == g_hwndCandidate) {
+        HideBackdropWindow();
     } else if (msg == WM_DESTROY) {
         if (hwnd == g_hwndCandidate) {
             HideBackdropWindow();
             g_hwndCandidate = nullptr;
         }
+        if (hwnd == g_hwndDecoration) g_hwndDecoration = nullptr;
     }
-}
-
-void UninstallRendererHooks() {
-    if (!g_hooksInstalled) return;
-    g_skinEnabled = false;
-
-    HMODULE hExe = GetModuleHandleW(nullptr);
-    if (hExe) {
-        PatchModuleIAT(hExe, "USER32.dll",   "UpdateLayeredWindow",       reinterpret_cast<void*>(Orig_UpdateLayeredWindow),       nullptr);
-        PatchModuleIAT(hExe, "USER32.dll",   "ShowWindow",                reinterpret_cast<void*>(Orig_ShowWindow),                nullptr);
-        PatchModuleIAT(hExe, "USER32.dll",   "SetWindowPos",              reinterpret_cast<void*>(Orig_SetWindowPos),              nullptr);
-        PatchModuleIAT(hExe, "KERNEL32.dll", "ReadFile",                  reinterpret_cast<void*>(Orig_ReadFile),                  nullptr);
-        PatchModuleIAT(hExe, "KERNEL32.dll", "GetOverlappedResult",       reinterpret_cast<void*>(Orig_GetOverlappedResult),       nullptr);
-        PatchModuleIAT(hExe, "KERNEL32.dll", "GetQueuedCompletionStatus", reinterpret_cast<void*>(Orig_GetQueuedCompletionStatus), nullptr);
-    }
-
-    if (g_dcrtVtable) {
-        if (Orig_RT_FillRoundedRect) PatchVtableSlot(g_dcrtVtable, 19, Orig_RT_FillRoundedRect, static_cast<PFN_RT_FillRoundedRect*>(nullptr));
-        if (Orig_RT_FillGeometry)    PatchVtableSlot(g_dcrtVtable, 23, Orig_RT_FillGeometry,    static_cast<PFN_RT_FillGeometry*>(nullptr));
-        if (Orig_RT_DrawTextLayout)  PatchVtableSlot(g_dcrtVtable, 28, Orig_RT_DrawTextLayout,  static_cast<PFN_RT_DrawTextLayout*>(nullptr));
-        if (Orig_RT_BeginDraw)       PatchVtableSlot(g_dcrtVtable, 48, Orig_RT_BeginDraw,       static_cast<PFN_RT_BeginDraw*>(nullptr));
-        if (Orig_RT_EndDraw)         PatchVtableSlot(g_dcrtVtable, 49, Orig_RT_EndDraw,         static_cast<PFN_RT_EndDraw*>(nullptr));
-        if (Orig_DCRT_BindDC)        PatchVtableSlot(g_dcrtVtable, 57, Orig_DCRT_BindDC,        static_cast<PFN_DCRT_BindDC*>(nullptr));
-        g_dcrtVtable = nullptr;
-    }
-
-    if (g_hwndBackdrop && IsWindow(g_hwndBackdrop)) {
-        if (g_backdropTimerId) KillTimer(g_hwndBackdrop, g_backdropTimerId);
-        DestroyWindow(g_hwndBackdrop);
-        g_hwndBackdrop = nullptr;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_captureMutex);
-        g_rtFrames.clear();
-        g_hdcToRt.clear();
-        g_lastTextRt = nullptr;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_pipeReadMutex);
-        g_pendingPipeReads.clear();
-    }
-
-    g_candDib.Release();
-    g_backdropDib.Release();
-    if (g_ourDCRT) { g_ourDCRT->Release(); g_ourDCRT = nullptr; }
-    if (g_hostD2DFactory) { g_hostD2DFactory->Release(); g_hostD2DFactory = nullptr; }
-    if (g_dwriteFactory) { g_dwriteFactory->Release(); g_dwriteFactory = nullptr; }
-
-    if (g_pSharedCfg) { UnmapViewOfFile(g_pSharedCfg); g_pSharedCfg = nullptr; }
-    if (g_hSharedMap) { CloseHandle(g_hSharedMap); g_hSharedMap = nullptr; }
-    if (g_hReloadEvent) { CloseHandle(g_hReloadEvent); g_hReloadEvent = nullptr; }
-
-    g_hooksInstalled = false;
 }
 
 } // namespace wetype_skin
